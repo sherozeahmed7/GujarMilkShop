@@ -40,9 +40,9 @@ router.get('/', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudA
       params.push(saleType);
     }
     if (customerId) {
-      conditions.push(`(s.customer_uuid = $${pIdx} OR s.local_id::text = $${pIdx})`);
+      conditions.push(`(s.customer_uuid::text = $${pIdx} OR s.customer_uuid IN (SELECT id FROM customers WHERE local_id::text = $${pIdx}))`);
       pIdx++;
-      params.push(customerId);
+      params.push(String(customerId));
     }
 
     const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
