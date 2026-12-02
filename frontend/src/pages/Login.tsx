@@ -18,6 +18,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { BrandLogo } from '../components/BrandLogo';
+import { isTauriApp } from '../utils/exportUtils';
 
 interface LoginUser {
   id: number;
@@ -160,8 +161,8 @@ export const Login: React.FC = () => {
         const { accessToken, user } = response.data;
         const roleKey = (user.role || '').toLowerCase().trim();
 
-        // If user is super_admin, proceed directly without shift prompt
-        if (roleKey === 'super_admin') {
+        // If user is super_admin or running in web browser (view-only), proceed directly without shift prompt
+        if (roleKey === 'super_admin' || !isTauriApp()) {
           completeLoginSession(accessToken, user);
           return;
         }
