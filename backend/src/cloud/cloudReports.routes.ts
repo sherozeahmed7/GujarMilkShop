@@ -51,7 +51,7 @@ router.get('/profit-loss', requireCloudScreen('Profit & Loss'), async (req: Clou
     const from = req.query.from as string || '2026-01-01';
     const to = req.query.to as string || new Date().toISOString().split('T')[0];
 
-    const [salesAgg, expensesAgg, walkInAgg, supplierAgg] = await Promise.all([
+    const [salesAgg, expensesAgg, walkInAgg, supplierAgg, returnsAgg, advAgg, allCustAdvAgg, manualMovementsRes, productsRes, saleItemsRes, costMovesRes, rateRes] = await Promise.all([
       queryWithRetry(`
         SELECT 
           COUNT(*)::int as count,
@@ -82,23 +82,151 @@ router.get('/profit-loss', requireCloudScreen('Profit & Loss'), async (req: Clou
         FROM supplier_payments
         WHERE date >= $1 AND date <= $2
       `, [from, to]),
+      queryWithRetry(`
+        SELECT
+          COUNT(*)::int AS count,
+          COALESCE(SUM(refund_amount), 0)::float AS total_returns,
+          COALESCE(SUM(CASE WHEN LOWER(COALESCE(payment_method, 'cash')) != 'khata' THEN refund_amount ELSE 0 END), 0)::float AS cash_online_refunds
+        FROM returns
+        WHERE COALESCE(status, 'Completed') != 'Cancelled' AND date >= $1 AND date <= $2
+      `, [from, to]).catch(() => ({ rows: [{ count: 0, total_returns: 0, cash_online_refunds: 0 }] })),
+      queryWithRetry(`
+        SELECT party_type, transaction_type, COALESCE(SUM(amount), 0)::float AS total
+        FROM advance_transactions
+        WHERE date >= $1 AND date <= $2
+        GROUP BY party_type, transaction_type
+      `, [from, to]).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry(`
+        SELECT transaction_type, COALESCE(SUM(amount), 0)::float AS total
+        FROM advance_transactions
+        WHERE party_type = 'customer'
+        GROUP BY transaction_type
+      `).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry(`
+        SELECT m.reference, m.created_at AS added_at, s.id AS sale_uuid, s.local_id AS sale_local_id,
+               s.total_amount::float, s.created_at AS sale_created_at,
+               c.name AS customer_name,
+               COALESCE(SUM(si.quantity), 0)::float AS qty,
+               STRING_AGG(si.item_name || ' (' || ROUND(si.quantity::numeric, 2)::text || ' kg)', ', ') AS items_summary
+        FROM inventory_movements m
+        JOIN sales s ON m.reference LIKE ('sale-' || COALESCE(s.local_id::text, s.id::text) || '-%')
+        LEFT JOIN customers c ON s.customer_uuid = c.id
+        LEFT JOIN sale_items si ON si.sale_uuid = s.id
+        WHERE m.source = 'Manual Ledger Entry'
+          AND ((m.date::date >= $1::date AND m.date::date <= $2::date) OR (m.created_at::date >= $1::date AND m.created_at::date <= $2::date))
+        GROUP BY m.reference, m.created_at, s.id, s.local_id, s.total_amount, s.created_at, c.name
+        ORDER BY m.created_at DESC
+      `, [from, to]).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry('SELECT * FROM inventory_products WHERE is_active = true ORDER BY name ASC').catch(() => ({ rows: [] as any[] })),
+      queryWithRetry(`
+        SELECT si.item_name, COALESCE(SUM(si.quantity), 0)::float AS qty, COALESCE(SUM(si.total_price), 0)::float AS revenue
+        FROM sale_items si
+        JOIN sales s ON si.sale_uuid = s.id
+        WHERE s.created_at >= $1 AND s.created_at <= ($2::date + INTERVAL '1 day')
+        GROUP BY si.item_name
+      `, [from, to]).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry(`
+        SELECT product_uuid, AVG(CASE WHEN unit_cost > 0 THEN unit_cost ELSE NULL END)::float AS avg_cost
+        FROM inventory_movements
+        GROUP BY product_uuid
+      `).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry('SELECT milk_rate, yogurt_rate, lassi_rate, butter_rate, ghee_rate FROM daily_rates ORDER BY created_at DESC LIMIT 1').catch(() => ({ rows: [] as any[] })),
     ]);
 
     const s = salesAgg.rows[0];
     const e = expensesAgg.rows[0];
     const w = walkInAgg.rows[0];
     const sup = supplierAgg.rows[0];
+    const ret = returnsAgg.rows[0] || { count: 0, total_returns: 0, cash_online_refunds: 0 };
 
-    const netSales = s.gross_sales - s.discounts;
+    let customerAdvanceReceived = 0;
+    let customerAdvanceUsed = 0;
+    let supplierAdvanceGiven = 0;
+    for (const r of advAgg.rows) {
+      if (r.party_type === 'customer' && r.transaction_type === 'ADVANCE_IN') customerAdvanceReceived = Number(r.total || 0);
+      if (r.party_type === 'customer' && r.transaction_type === 'ADVANCE_USED') customerAdvanceUsed = Number(r.total || 0);
+      if (r.party_type === 'supplier' && r.transaction_type === 'ADVANCE_OUT') supplierAdvanceGiven = Number(r.total || 0);
+    }
+    const allAdvIn = allCustAdvAgg.rows.find((r: any) => r.transaction_type === 'ADVANCE_IN')?.total || 0;
+    const allAdvUsed = allCustAdvAgg.rows.find((r: any) => r.transaction_type === 'ADVANCE_USED')?.total || 0;
+    const customerAdvanceRemaining = Math.max(0, Math.round((Number(allAdvIn) - Number(allAdvUsed)) * 100) / 100);
+    const combinedAdvancePayments = Math.round((customerAdvanceReceived + supplierAdvanceGiven) * 100) / 100;
+
+    const backdatedSeen = new Set<string>();
+    const backdatedKhataList: any[] = [];
+    let backdatedKhataAmount = 0;
+    let backdatedKhataQty = 0;
+    for (const r of manualMovementsRes.rows) {
+      if (backdatedSeen.has(r.sale_uuid)) continue;
+      backdatedSeen.add(r.sale_uuid);
+      const amt = Number(r.total_amount || 0);
+      const qty = Number(r.qty || 0);
+      backdatedKhataAmount += amt;
+      backdatedKhataQty += qty;
+      backdatedKhataList.push({
+        id: r.sale_local_id || r.sale_uuid,
+        entryDate: r.sale_created_at ? new Date(r.sale_created_at).toISOString().slice(0, 10) : '',
+        addedAt: r.added_at ? new Date(r.added_at).toISOString().slice(0, 10) : '',
+        customerName: r.customer_name || 'Khata Customer',
+        itemsSummary: r.items_summary || 'Milk',
+        quantity: Math.round(qty * 1000) / 1000,
+        totalAmount: Math.round(amt * 100) / 100,
+      });
+    }
+
+    const costMap = new Map<string, number>();
+    for (const cm of costMovesRes.rows) costMap.set(cm.product_uuid, Number(cm.avg_cost || 0));
+    const latestRate = rateRes.rows[0] || {};
+    const soldItemMap = new Map<string, { qty: number; revenue: number }>();
+    for (const si of saleItemsRes.rows) {
+      const k = (si.item_name || '').trim().toLowerCase();
+      const prev = soldItemMap.get(k) || { qty: 0, revenue: 0 };
+      prev.qty += Number(si.qty || 0);
+      prev.revenue += Number(si.revenue || 0);
+      soldItemMap.set(k, prev);
+    }
+
+    const productProfitability = productsRes.rows.map((p: any) => {
+      const key = (p.name || '').trim().toLowerCase();
+      const sold = soldItemMap.get(key) || { qty: 0, revenue: 0 };
+      const unitCost = costMap.get(p.id) || 0;
+      const sellPrice = key === 'milk' ? Number(latestRate.milk_rate || p.sell_price || 0)
+        : (key === 'yogurt' || key === 'yog') ? Number(latestRate.yogurt_rate || p.sell_price || 0)
+        : key === 'lassi' ? Number(latestRate.lassi_rate || p.sell_price || 0)
+        : key === 'butter' ? Number(latestRate.butter_rate || p.sell_price || 0)
+        : key === 'ghee' ? Number(latestRate.ghee_rate || p.sell_price || 0)
+        : Number(p.sell_price || 0);
+      const pCogs = Math.round(sold.qty * unitCost * 100) / 100;
+      const pRev = Math.round(sold.revenue * 100) / 100;
+      const pGross = Math.round((pRev - pCogs) * 100) / 100;
+      return {
+        product: key,
+        displayName: p.name,
+        category: p.category || 'Dairy',
+        unit: p.unit || 'kg',
+        unitCost: Math.round(unitCost * 100) / 100,
+        sellPrice: Math.round(sellPrice * 100) / 100,
+        quantitySold: Math.round(sold.qty * 1000) / 1000,
+        revenue: pRev,
+        cogs: pCogs,
+        grossProfit: pGross,
+        margin: pRev > 0 ? Number(((pGross / pRev) * 100).toFixed(2)) : 0,
+      };
+    });
+
+    const totalReturns = Number(ret.total_returns || 0);
+    const totalRefunds = Number(ret.cash_online_refunds || 0);
+    const netSales = s.gross_sales - s.discounts - totalReturns;
     const cogs = w.cogs || 0;
     const grossProfit = netSales - cogs;
     const netProfit = grossProfit - e.total_expenses;
+    const netCollected = Math.max(0, s.amount_collected - totalRefunds);
 
     const plPayload = {
       summary: {
         grossSales: s.gross_sales,
         discounts: s.discounts,
-        returns: 0,
+        returns: totalReturns,
         netSales,
         cogs,
         grossProfit,
@@ -108,10 +236,35 @@ router.get('/profit-loss', requireCloudScreen('Profit & Loss'), async (req: Clou
         totalSupplierPaid: sup.total_paid,
         netProfit,
         netProfitMargin: netSales > 0 ? ((netProfit / netSales) * 100).toFixed(2) : 0,
-        amountCollected: s.amount_collected,
+        amountCollected: netCollected,
         borrowedAmount: s.borrowed_amount,
         numberOfSales: s.count,
-        numberOfReturns: 0,
+        numberOfReturns: Number(ret.count || 0),
+        backdatedKhataAmount: Math.round(backdatedKhataAmount * 100) / 100,
+        backdatedKhataQty: Math.round(backdatedKhataQty * 1000) / 1000,
+        backdatedKhataCount: backdatedKhataList.length,
+        customerAdvanceReceived,
+        customerAdvanceUsed,
+        customerAdvanceRemaining,
+        supplierAdvanceGiven,
+        combinedAdvancePayments,
+      },
+      collectionsBreakdown: {
+        cashCollected: netCollected,
+        onlineCollected: 0,
+        grossCashCollected: s.amount_collected,
+        grossOnlineCollected: 0,
+        totalRefunds,
+        khataReceived: 0,
+        otherCollected: 0,
+        totalAmountCollected: netCollected,
+      },
+      productProfitability,
+      backdatedKhataSummary: {
+        totalAmount: Math.round(backdatedKhataAmount * 100) / 100,
+        totalQty: Math.round(backdatedKhataQty * 1000) / 1000,
+        count: backdatedKhataList.length,
+        list: backdatedKhataList,
       },
       dateRange: { from, to },
       cloudNotice: 'Generated directly from Neon Cloud PostgreSQL mirror.',
@@ -496,29 +649,117 @@ router.get('/cash-register', requireCloudScreen('Cash Register Report'), async (
 // GET /api/reports/inventory
 router.get('/inventory', requireCloudScreen('Inventory Report'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
   try {
-    const [productsRes, collectionsRes] = await Promise.all([
-      queryWithRetry('SELECT * FROM inventory_products ORDER BY name ASC'),
+    const from = req.query.from as string | undefined;
+    const to = req.query.to as string | undefined;
+    const isAllTime = !from && !to;
+
+    const [productsRes, collectionsRes, movesRes, rateRes] = await Promise.all([
+      queryWithRetry('SELECT * FROM inventory_products WHERE is_active = true ORDER BY name ASC'),
       queryWithRetry(`
         SELECT sc.*, s.name AS supplier_name, s.code AS supplier_code
         FROM supplier_collections sc
         LEFT JOIN suppliers s ON sc.supplier_uuid = s.id
+        ${!isAllTime && from && to ? 'WHERE sc.date >= $1 AND sc.date <= $2' : ''}
         ORDER BY sc.date DESC
-        LIMIT 100
-      `),
+        LIMIT 200
+      `, !isAllTime && from && to ? [from, to] : []),
+      queryWithRetry('SELECT product_uuid, movement_type, quantity::float, unit_cost::float, date FROM inventory_movements ORDER BY date ASC'),
+      queryWithRetry('SELECT milk_rate, yogurt_rate, lassi_rate, butter_rate, ghee_rate FROM daily_rates ORDER BY created_at DESC LIMIT 1').catch(() => ({ rows: [] as any[] })),
     ]);
 
-    const rows = productsRes.rows.map((p: any) => ({
-      sku: p.code,
-      name: p.name,
-      category: p.category,
-      stock: 0,
-      costPrice: 0,
-      salePrice: 0,
-      inventoryValue: 0,
-      retailValue: 0,
-      stockStatus: 'In Stock',
-      supplier: 'All',
-    }));
+    const latestRate = rateRes.rows[0] || {};
+    const movesByProd = new Map<string, any[]>();
+    for (const m of movesRes.rows) {
+      const list = movesByProd.get(m.product_uuid) || [];
+      list.push(m);
+      movesByProd.set(m.product_uuid, list);
+    }
+
+    const dailyBreakdown: any[] = [];
+    const rows = productsRes.rows.map((p: any) => {
+      const pMoves = movesByProd.get(p.id) || [];
+      const openingStock = isAllTime || !from
+        ? 0
+        : Math.round(pMoves.filter((m) => new Date(m.date).toISOString().slice(0, 10) < from).reduce((s, m) => s + Number(m.quantity || 0), 0) * 100) / 100;
+      const periodMoves = isAllTime || !from || !to
+        ? pMoves
+        : pMoves.filter((m) => {
+            const d = new Date(m.date).toISOString().slice(0, 10);
+            return d >= from && d <= to;
+          });
+
+      const stockIn = Math.round(periodMoves.filter((m) => Number(m.quantity) > 0 && m.movement_type !== 'RETURN').reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+      const returns = Math.round(periodMoves.filter((m) => m.movement_type === 'RETURN').reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+      const stockOut = Math.round(Math.abs(periodMoves.filter((m) => Number(m.quantity) < 0).reduce((s, m) => s + Number(m.quantity), 0)) * 100) / 100;
+      const netMove = Math.round(periodMoves.reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+      const remainingStock = isAllTime
+        ? Math.round(pMoves.reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100
+        : Math.round((openingStock + netMove) * 100) / 100;
+
+      // Daily rows
+      let running = openingStock;
+      const byDate = new Map<string, any[]>();
+      for (const m of periodMoves) {
+        const dKey = new Date(m.date).toISOString().slice(0, 10);
+        const list = byDate.get(dKey) || [];
+        list.push(m);
+        byDate.set(dKey, list);
+      }
+      for (const dKey of Array.from(byDate.keys()).sort()) {
+        const dMoves = byDate.get(dKey)!;
+        const dayOpen = running;
+        const dayIn = Math.round(dMoves.filter((m) => Number(m.quantity) > 0 && m.movement_type !== 'RETURN').reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+        const dayRet = Math.round(dMoves.filter((m) => m.movement_type === 'RETURN').reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+        const dayOut = Math.round(Math.abs(dMoves.filter((m) => Number(m.quantity) < 0).reduce((s, m) => s + Number(m.quantity), 0)) * 100) / 100;
+        const dayNet = Math.round(dMoves.reduce((s, m) => s + Number(m.quantity), 0) * 100) / 100;
+        const dayRem = Math.round((dayOpen + dayNet) * 100) / 100;
+        running = dayRem;
+        dailyBreakdown.push({
+          date: dKey,
+          sku: p.code,
+          productName: p.name,
+          unit: p.unit || 'kg',
+          openingStock: dayOpen,
+          stockIn: dayIn,
+          returns: dayRet,
+          stockOut: dayOut,
+          remainingStock: dayRem,
+        });
+      }
+
+      const costMoves = pMoves.filter((m) => Number(m.unit_cost) > 0);
+      const costPrice = costMoves.length > 0
+        ? Math.round((costMoves.reduce((s, m) => s + Number(m.unit_cost), 0) / costMoves.length) * 100) / 100
+        : 0;
+      const lowName = (p.name || '').toLowerCase();
+      const salePrice = lowName.includes('milk') ? Number(latestRate.milk_rate || 0)
+        : lowName.includes('yogurt') ? Number(latestRate.yogurt_rate || 0)
+        : lowName.includes('lassi') ? Number(latestRate.lassi_rate || 0)
+        : lowName.includes('butter') ? Number(latestRate.butter_rate || 0)
+        : lowName.includes('ghee') ? Number(latestRate.ghee_rate || 0)
+        : (Number(p.sell_price || 0) > 0 ? Number(p.sell_price) : costPrice);
+      const threshold = Number(p.low_stock_threshold || 0);
+      const stockStatus = remainingStock <= 0 ? 'Out of Stock' : remainingStock <= threshold ? 'Low Stock' : 'In Stock';
+
+      return {
+        sku: p.code,
+        name: p.name,
+        category: p.category,
+        unit: p.unit || 'kg',
+        stock: remainingStock,
+        openingStock,
+        stockIn,
+        stockOut,
+        remainingStock,
+        costPrice,
+        salePrice,
+        inventoryValue: Math.round(remainingStock * costPrice * 100) / 100,
+        retailValue: Math.round(remainingStock * salePrice * 100) / 100,
+        stockStatus,
+        supplier: 'All',
+      };
+    });
+    dailyBreakdown.sort((a, b) => b.date.localeCompare(a.date) || a.productName.localeCompare(b.productName));
 
     const supplierMilkReceipts = collectionsRes.rows.map((sc: any) => ({
       id: String(sc.local_id || sc.id),
@@ -539,18 +780,21 @@ router.get('/inventory', requireCloudScreen('Inventory Report'), async (req: Clo
     return ApiResponse.success(res, 'Inventory report fetched', {
       summary: {
         totalProducts: rows.length,
-        totalStock: 0,
-        lowStockItems: 0,
-        outOfStockItems: 0,
-        inventoryValue: 0,
-        costValue: 0,
-        estimatedRetailValue: 0,
+        totalStock: Math.round(rows.reduce((s: number, r: any) => s + r.remainingStock, 0) * 100) / 100,
+        lowStockItems: rows.filter((r: any) => r.stockStatus === 'Low Stock').length,
+        outOfStockItems: rows.filter((r: any) => r.stockStatus === 'Out of Stock').length,
+        inventoryValue: Math.round(rows.reduce((s: number, r: any) => s + r.inventoryValue, 0) * 100) / 100,
+        costValue: Math.round(rows.reduce((s: number, r: any) => s + r.inventoryValue, 0) * 100) / 100,
+        estimatedRetailValue: Math.round(rows.reduce((s: number, r: any) => s + r.retailValue, 0) * 100) / 100,
         totalMilkReceived,
         totalMilkCost,
         averageMilkRate: totalMilkReceived > 0 ? Math.round((totalMilkCost / totalMilkReceived) * 100) / 100 : 0,
         supplierReceiptCount: supplierMilkReceipts.length,
+        totalPeriodStockIn: Math.round(rows.reduce((s: number, r: any) => s + r.stockIn, 0) * 100) / 100,
+        totalPeriodStockOut: Math.round(rows.reduce((s: number, r: any) => s + r.stockOut, 0) * 100) / 100,
       },
       products: rows,
+      dailyBreakdown,
       categories: ['Dairy'],
       suppliers: [],
       supplierOptions: [],
@@ -571,18 +815,113 @@ router.get('/customers', requireCloudScreen('Customer Report'), async (req: Clou
     const from = (req.query.from as string) || '2020-01-01';
     const to = (req.query.to as string) || new Date().toISOString().split('T')[0];
 
-    const resCust = await queryWithRetry(`
-      SELECT 
-        c.id, c.local_id, c.name, c.phone, c.customer_type, c.status, c.updated_at,
-        COUNT(s.id)::int as total_orders,
-        COALESCE(SUM(s.total_amount), 0)::float as total_billed,
-        COALESCE(SUM(s.paid_amount), 0)::float as total_paid,
-        COALESCE(SUM(s.remaining_balance), 0)::float as total_due
-      FROM customers c
-      LEFT JOIN sales s ON c.id = s.customer_uuid AND s.created_at::date >= $1::date AND s.created_at::date <= $2::date
-      GROUP BY c.id, c.local_id, c.name, c.phone, c.customer_type, c.status, c.updated_at
-      ORDER BY total_billed DESC
-    `, [from, to]);
+    const [resCust, backdatedRes, advRowsRes] = await Promise.all([
+      queryWithRetry(`
+        SELECT 
+          c.id, c.local_id, c.name, c.phone, c.customer_type, c.status, c.updated_at,
+          COUNT(s.id)::int as total_orders,
+          COALESCE(SUM(s.total_amount), 0)::float as total_billed,
+          COALESCE(SUM(s.paid_amount), 0)::float as total_paid,
+          COALESCE(SUM(s.remaining_balance), 0)::float as total_due
+        FROM customers c
+        LEFT JOIN sales s ON c.id = s.customer_uuid AND s.created_at::date >= $1::date AND s.created_at::date <= $2::date
+        GROUP BY c.id, c.local_id, c.name, c.phone, c.customer_type, c.status, c.updated_at
+        ORDER BY total_billed DESC
+      `, [from, to]),
+      queryWithRetry(`
+        SELECT m.created_at AS added_at, s.id AS sale_uuid, s.local_id AS sale_local_id,
+               s.total_amount::float, s.created_at AS sale_created_at,
+               c.local_id AS customer_local_id, c.name AS customer_name, c.phone AS customer_phone,
+               COALESCE(SUM(si.quantity), 0)::float AS qty,
+               STRING_AGG(DISTINCT si.item_name, ', ') AS item_names
+        FROM inventory_movements m
+        JOIN sales s ON m.reference LIKE ('sale-' || COALESCE(s.local_id::text, s.id::text) || '-%')
+        LEFT JOIN customers c ON s.customer_uuid = c.id
+        LEFT JOIN sale_items si ON si.sale_uuid = s.id
+        WHERE m.source = 'Manual Ledger Entry'
+          AND ((m.date::date >= $1::date AND m.date::date <= $2::date) OR (m.created_at::date >= $1::date AND m.created_at::date <= $2::date))
+        GROUP BY m.created_at, s.id, s.local_id, s.total_amount, s.created_at, c.local_id, c.name, c.phone
+        ORDER BY m.created_at DESC
+      `, [from, to]).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry(`
+        SELECT a.*, c.local_id AS customer_local_id, c.name AS customer_name, c.phone AS customer_phone,
+               s.local_id AS sale_local_id
+        FROM advance_transactions a
+        LEFT JOIN customers c ON a.customer_uuid = c.id
+        LEFT JOIN sales s ON a.sale_uuid = s.id
+        WHERE a.party_type = 'customer'
+        ORDER BY a.date DESC, a.id DESC
+      `).catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    const seenBk = new Set<string>();
+    const backdatedList: any[] = [];
+    let backdatedTotalAmt = 0;
+    let backdatedTotalQty = 0;
+    for (const r of backdatedRes.rows) {
+      if (seenBk.has(r.sale_uuid)) continue;
+      seenBk.add(r.sale_uuid);
+      const amt = Number(r.total_amount || 0);
+      const qty = Number(r.qty || 0);
+      backdatedTotalAmt += amt;
+      backdatedTotalQty += qty;
+      backdatedList.push({
+        id: r.sale_local_id || r.sale_uuid,
+        customerId: r.customer_local_id || null,
+        entryDate: r.sale_created_at ? new Date(r.sale_created_at).toISOString().slice(0, 10) : '',
+        addedAt: r.added_at ? new Date(r.added_at).toISOString().slice(0, 10) : '',
+        customerName: r.customer_name || 'Khata Customer',
+        customerPhone: r.customer_phone || '',
+        itemNames: r.item_names || 'Milk',
+        quantity: Math.round(qty * 1000) / 1000,
+        totalAmount: Math.round(amt * 100) / 100,
+      });
+    }
+
+    const advByCust = new Map<string, any>();
+    let periodAdvIn = 0;
+    let periodAdvUsed = 0;
+    for (const row of advRowsRes.rows) {
+      if (!row.customer_uuid) continue;
+      let entry = advByCust.get(row.customer_uuid);
+      if (!entry) {
+        entry = {
+          customerId: row.customer_local_id || row.customer_uuid,
+          customerName: row.customer_name || 'Customer',
+          customerPhone: row.customer_phone || '',
+          periodAdvanceReceived: 0,
+          totalAdvanceReceived: 0,
+          totalAdvanceUsed: 0,
+          remainingAdvance: 0,
+          milkSentQty: 0,
+          deliveries: [],
+        };
+        advByCust.set(row.customer_uuid, entry);
+      }
+      const amt = Number(row.amount || 0);
+      const inPeriod = row.date >= from && row.date <= to;
+      if (row.transaction_type === 'ADVANCE_IN') {
+        entry.totalAdvanceReceived += amt;
+        if (inPeriod) {
+          entry.periodAdvanceReceived += amt;
+          periodAdvIn += amt;
+        }
+      } else if (row.transaction_type === 'ADVANCE_USED') {
+        entry.totalAdvanceUsed += amt;
+        if (inPeriod) periodAdvUsed += amt;
+        entry.deliveries.push({
+          date: row.date,
+          saleId: row.sale_local_id || null,
+          itemsSummary: row.notes || 'Milk / Sale',
+          quantity: 0,
+          amount: amt,
+        });
+      }
+    }
+    const advList = Array.from(advByCust.values()).map((c) => ({
+      ...c,
+      remainingAdvance: Math.max(0, Math.round((c.totalAdvanceReceived - c.totalAdvanceUsed) * 100) / 100),
+    }));
 
     const rows = resCust.rows.map((c: any) => ({
       id: c.local_id || c.id,
@@ -609,6 +948,19 @@ router.get('/customers', requireCloudScreen('Customer Report'), async (req: Clou
     return ApiResponse.success(res, 'Customer report fetched', {
       summary,
       customers: rows,
+      backdatedKhataSummary: {
+        totalAmount: Math.round(backdatedTotalAmt * 100) / 100,
+        totalQty: Math.round(backdatedTotalQty * 1000) / 1000,
+        count: backdatedList.length,
+        list: backdatedList,
+      },
+      advanceSummary: {
+        totalAdvanceReceived: periodAdvIn,
+        totalAdvanceUsed: periodAdvUsed,
+        totalRemainingAdvance: advList.reduce((s, c) => s + c.remainingAdvance, 0),
+        allTimeAdvanceReceived: advList.reduce((s, c) => s + c.totalAdvanceReceived, 0),
+        customers: advList,
+      },
       trendData: [],
       topCustomers: rows.slice(0, 5).map((c: any) => ({ label: c.name.split(' ')[0], value: c.totalSales })),
       outstandingChart: rows.filter((c: any) => c.outstanding > 0).map((c: any) => ({ label: c.name.split(' ')[0], value: c.outstanding })),

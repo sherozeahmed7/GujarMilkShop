@@ -47,6 +47,8 @@ export interface CreateCustomerPayload {
   openingBalance?: number;
   /** Optional custom milk rate per kg */
   customMilkRate?: number | null;
+  /** Optional custom yogurt rate per kg */
+  customYogurtRate?: number | null;
 }
 
 export interface UpdateCustomerPayload {
@@ -57,6 +59,8 @@ export interface UpdateCustomerPayload {
   openingBalance?: number;
   /** Optional custom milk rate per kg */
   customMilkRate?: number | null;
+  /** Optional custom yogurt rate per kg */
+  customYogurtRate?: number | null;
 }
 
 export class CustomerService {
@@ -66,7 +70,7 @@ export class CustomerService {
    * period so it appears in Previous and can be collected like normal dues.
    */
   static async createCustomer(payload: CreateCustomerPayload) {
-    const { name, phone, address, customerType, openingBalance, customMilkRate } = payload;
+    const { name, phone, address, customerType, openingBalance, customMilkRate, customYogurtRate } = payload;
 
     if (!name || !name.trim()) {
       return {
@@ -101,7 +105,8 @@ export class CustomerService {
           address: address?.trim() || null,
           customerType,
           status: 'active',
-          customMilkRate: customMilkRate != null && Number(customMilkRate) > 0 ? Number(customMilkRate) : null
+          customMilkRate: customMilkRate != null && Number(customMilkRate) > 0 ? Number(customMilkRate) : null,
+          customYogurtRate: customYogurtRate != null && Number(customYogurtRate) > 0 ? Number(customYogurtRate) : null
         }
       });
 
@@ -168,6 +173,7 @@ export class CustomerService {
       data: customer
     };
   }
+
 
   /**
    * List registered ledger customers.
@@ -237,11 +243,36 @@ export class CustomerService {
       andFilters.push({ sales: openDuesFilter });
     } else if (duesStatus === 'paid') {
       andFilters.push({ sales: noOpenDuesFilter });
+    } else if (duesStatus === 'last_month') {
+      const now = new Date();
+      const lastMonthStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
+      const lastMonthEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
+      andFilters.push({
+        sales: {
+          some: {
+            status: { in: ['pending', 'partial'] },
+            remainingBalance: { gt: 0 },
+            createdAt: { gte: lastMonthStart, lte: lastMonthEnd }
+          }
+        }
+      });
+    } else if (duesStatus === 'excluding_this_month') {
+      const now = new Date();
+      const thisMonthStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
+      andFilters.push({
+        sales: {
+          some: {
+            status: { in: ['pending', 'partial'] },
+            remainingBalance: { gt: 0 },
+            createdAt: { lt: thisMonthStart }
+          }
+        }
+      });
     } else if (duesStatus && duesStatus !== 'all') {
       return {
         success: false,
         statusCode: 400,
-        message: 'Invalid duesStatus. Allowed: pending, paid, all.'
+        message: 'Invalid duesStatus. Allowed: pending, paid, last_month, excluding_this_month, all.'
       };
     }
 
@@ -308,13 +339,14 @@ export class CustomerService {
     const periodStartDaily = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
     const periodStartMonthly = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
 
-    // Run all 4 aggregate queries in parallel for maximum speed
+    // Run all aggregate queries in parallel for maximum speed
     const [
       remainingAgg,    // open dues per customer (pending/partial with remaining > 0)
       paidAgg,         // total paid per customer across all time
       currentDailyAgg, // totalAmount for daily ledger customers in current period
       currentMonthlyAgg, // totalAmount for monthly ledger customers in current period
-      lastSaleAgg      // most recent sale date per customer
+      lastSaleAgg,     // most recent sale date per customer
+      customerReturns  // returns linked to these customers' sales
     ] = await Promise.all([
       // 1. Open remaining balance
       prisma.sale.groupBy({
@@ -380,8 +412,53 @@ export class CustomerService {
         by: ['customerId'],
         where: { customerId: { in: customerIds } },
         _max: { createdAt: true }
-      })
+      }),
+
+      // 5. Sales for these customers (used to link returns to customers & periods)
+      prisma.sale.findMany({
+        where: { customerId: { in: customerIds } },
+        select: { id: true, customerId: true, saleType: true, createdAt: true },
+      }),
     ]);
+
+    const customerSaleMap = new Map(
+      customerReturns.map((s) => [s.id, s])
+    );
+    const returnsList = customerReturns.length > 0
+      ? (await prisma.return.findMany({
+          where: {
+            saleId: { not: null },
+          },
+          select: {
+            saleId: true,
+            refundAmount: true,
+            createdAt: true,
+            status: true,
+          },
+        })).filter((r) => r.status !== 'Cancelled' && r.saleId != null && customerSaleMap.has(r.saleId))
+      : [];
+
+    const advanceRows = await prisma.advanceTransaction.findMany({
+      where: {
+        partyType: 'customer',
+        customerId: { in: customerIds },
+      },
+      select: {
+        customerId: true,
+        transactionType: true,
+        amount: true,
+      },
+    });
+    const advanceInMap = new Map<number, number>();
+    const advanceUsedMap = new Map<number, number>();
+    for (const adv of advanceRows) {
+      if (!adv.customerId) continue;
+      if (adv.transactionType === 'ADVANCE_IN') {
+        advanceInMap.set(adv.customerId, (advanceInMap.get(adv.customerId) || 0) + adv.amount);
+      } else if (adv.transactionType === 'ADVANCE_USED') {
+        advanceUsedMap.set(adv.customerId, (advanceUsedMap.get(adv.customerId) || 0) + adv.amount);
+      }
+    }
 
     // Build lookup maps for O(1) access
     const remainingMap = new Map(remainingAgg.map((r) => [r.customerId!, r._sum.remainingBalance || 0]));
@@ -407,24 +484,66 @@ export class CustomerService {
     const currentMonthlyMap = new Map(currentMonthlyAgg.map((r) => [r.customerId!, r._sum.totalAmount || 0]));
     const lastSaleMap = new Map(lastSaleAgg.map((r) => [r.customerId!, r._max.createdAt]));
 
+    const returnedTotalMap = new Map<number, number>();
+    const currentDailyReturnMap = new Map<number, number>();
+    const currentMonthlyReturnMap = new Map<number, number>();
+    const dailyStart = rangeStart || periodStartDaily;
+    const monthlyStart = rangeStart || periodStartMonthly;
+
+    for (const r of returnsList) {
+      const linkedSale = r.saleId ? customerSaleMap.get(r.saleId) : undefined;
+      const cId = linkedSale?.customerId;
+      if (!cId) continue;
+      const amt = r.refundAmount || 0;
+      const saleCreated = linkedSale?.createdAt;
+      if (!rangeStart && !rangeEnd) {
+        returnedTotalMap.set(cId, (returnedTotalMap.get(cId) || 0) + amt);
+      } else if (
+        (!rangeStart || r.createdAt >= rangeStart) &&
+        (!rangeEnd || r.createdAt <= rangeEnd)
+      ) {
+        returnedTotalMap.set(cId, (returnedTotalMap.get(cId) || 0) + amt);
+      }
+
+      if (saleCreated) {
+        if (
+          linkedSale?.saleType === 'ledger_daily' &&
+          saleCreated >= dailyStart &&
+          (!rangeEnd || saleCreated <= rangeEnd)
+        ) {
+          currentDailyReturnMap.set(cId, (currentDailyReturnMap.get(cId) || 0) + amt);
+        } else if (
+          linkedSale?.saleType === 'ledger_monthly' &&
+          saleCreated >= monthlyStart &&
+          (!rangeEnd || saleCreated <= rangeEnd)
+        ) {
+          currentMonthlyReturnMap.set(cId, (currentMonthlyReturnMap.get(cId) || 0) + amt);
+        }
+      }
+    }
+
     const data = customers.map((c) => {
       const openingSale = c.sales[0];
       const openingBalance = openingSale ? money(openingSale.totalAmount) : 0;
 
       const remainingBalance = money(remainingMap.get(c.id) || 0);
       const paidAmount = money(paidMap.get(c.id) || 0);
-      const currentDue = money(
+      const returnedAmount = money(returnedTotalMap.get(c.id) || 0);
+      const rawCurrentDue =
         c.customerType === 'daily_ledger'
-          ? (currentDailyMap.get(c.id) || 0)
-          : (currentMonthlyMap.get(c.id) || 0)
-      );
+          ? (currentDailyMap.get(c.id) || 0) - (currentDailyReturnMap.get(c.id) || 0)
+          : (currentMonthlyMap.get(c.id) || 0) - (currentMonthlyReturnMap.get(c.id) || 0);
+      const currentDue = money(Math.max(0, rawCurrentDue));
 
-      // previousDue = total billed - currentDue billing
+      // previousDue = total billed (net of returns) - currentDue billing
       const totalBilled = money(paidAmount + remainingBalance);
       const previousDue = money(Math.max(0, totalBilled - currentDue));
       const totalAmount = money(currentDue + previousDue);
 
       const lastSaleDate = lastSaleMap.get(c.id);
+      const advanceReceived = money(advanceInMap.get(c.id) || 0);
+      const advanceUsed = money(advanceUsedMap.get(c.id) || 0);
+      const advanceBalance = money(Math.max(0, advanceReceived - advanceUsed));
 
       const { sales: _sales, ...rest } = c;
       return {
@@ -434,8 +553,12 @@ export class CustomerService {
         previousDue,
         totalAmount,
         paidAmount,
+        returnedAmount,
         remainingBalance,
         totalDue: remainingBalance,
+        advanceReceived,
+        advanceUsed,
+        advanceBalance,
         lastSaleDate: lastSaleDate ? lastSaleDate.toISOString() : null
       };
     });
@@ -866,12 +989,39 @@ export class CustomerService {
     const openingSale = sales[0];
     const openingBalance = openingSale ? money(openingSale.totalAmount) : 0;
 
+    const balanceAgg = await prisma.sale.aggregate({
+      where: {
+        customerId: id,
+        status: { in: ['pending', 'partial'] },
+        remainingBalance: { gt: 0 },
+      },
+      _sum: { remainingBalance: true },
+    });
+    const balance = money(balanceAgg._sum.remainingBalance || 0);
+
+    const advanceTransactions = await prisma.advanceTransaction.findMany({
+      where: { partyType: 'customer', customerId: id },
+      orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+    });
+    const advanceReceived = money(
+      advanceTransactions.filter((t) => t.transactionType === 'ADVANCE_IN').reduce((s, t) => s + t.amount, 0)
+    );
+    const advanceUsed = money(
+      advanceTransactions.filter((t) => t.transactionType === 'ADVANCE_USED').reduce((s, t) => s + t.amount, 0)
+    );
+    const advanceBalance = money(Math.max(0, advanceReceived - advanceUsed));
+
     return {
       success: true,
       statusCode: 200,
       data: {
         ...rest,
-        openingBalance
+        openingBalance,
+        balance,
+        advanceBalance,
+        advanceReceived,
+        advanceUsed,
+        advanceTransactions,
       }
     };
   }
@@ -927,7 +1077,8 @@ export class CustomerService {
           ...(payload.phone !== undefined ? { phone: payload.phone?.trim() || null } : {}),
           ...(payload.address !== undefined ? { address: payload.address?.trim() || null } : {}),
           ...(payload.customerType !== undefined ? { customerType: payload.customerType } : {}),
-          ...(payload.customMilkRate !== undefined ? { customMilkRate: payload.customMilkRate != null && Number(payload.customMilkRate) > 0 ? Number(payload.customMilkRate) : null } : {})
+          ...(payload.customMilkRate !== undefined ? { customMilkRate: payload.customMilkRate != null && Number(payload.customMilkRate) > 0 ? Number(payload.customMilkRate) : null } : {}),
+          ...(payload.customYogurtRate !== undefined ? { customYogurtRate: payload.customYogurtRate != null && Number(payload.customYogurtRate) > 0 ? Number(payload.customYogurtRate) : null } : {})
         }
       });
 
@@ -1048,6 +1199,7 @@ export class CustomerService {
     };
   }
 
+
   /**
    * Soft-delete a customer (sets status to inactive).
    * Ledger sales history is preserved.
@@ -1087,6 +1239,7 @@ export class CustomerService {
     };
   }
 
+
   /**
    * Activate or deactivate a customer
    */
@@ -1123,6 +1276,7 @@ export class CustomerService {
       data: customer
     };
   }
+
 
   /**
    * Get all pending/partial sales (dues) for a ledger customer
@@ -1388,6 +1542,127 @@ export class CustomerService {
         totalDiscount: discountAmount,
         sales: settledSales
       }
+    };
+  }
+
+  /**
+   * Receive an advance payment from a Khata customer.
+   * Only allowed when previous dues are cleared (remainingBalance === 0).
+   */
+  static async receiveAdvance(
+    customerId: number,
+    paymentMethod: string,
+    amount: number,
+    notes?: string,
+    userId?: number
+  ) {
+    const customer = await prisma.customer.findUnique({ where: { id: customerId } });
+    if (!customer) {
+      return { success: false, statusCode: 404, message: 'Customer not found.' };
+    }
+    if (customer.status !== 'active') {
+      return { success: false, statusCode: 400, message: 'Cannot add advance for an inactive customer.' };
+    }
+    if (!paymentMethod || !(PAYMENT_METHODS as readonly string[]).includes(paymentMethod)) {
+      return {
+        success: false,
+        statusCode: 400,
+        message: `Invalid paymentMethod. Allowed: ${PAYMENT_METHODS.join(', ')}`,
+      };
+    }
+    const advAmount = money(Number(amount));
+    if (!advAmount || advAmount <= 0 || Number.isNaN(advAmount)) {
+      return { success: false, statusCode: 400, message: 'Advance amount must be greater than 0.' };
+    }
+
+    const openDues = await prisma.sale.aggregate({
+      where: {
+        customerId,
+        status: { in: ['pending', 'partial'] },
+        remainingBalance: { gt: 0 },
+      },
+      _sum: { remainingBalance: true },
+    });
+    const totalDue = money(openDues._sum.remainingBalance || 0);
+    if (totalDue > 0) {
+      return {
+        success: false,
+        statusCode: 400,
+        message: `Please clear previous dues of Rs. ${totalDue.toLocaleString()} first before adding an advance payment.`,
+      };
+    }
+
+    const now = new Date();
+    const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+
+    const created = await prisma.$transaction(async (tx) => {
+      const openShift = await tx.shift.findFirst({
+        where: { status: 'Open' },
+        orderBy: { openedAt: 'asc' },
+        select: { id: true },
+      });
+
+      const adv = await tx.advanceTransaction.create({
+        data: {
+          partyType: 'customer',
+          customerId,
+          transactionType: 'ADVANCE_IN',
+          amount: advAmount,
+          method: paymentMethod,
+          date: todayYMD,
+          shiftId: openShift?.id || null,
+          notes: notes?.trim() || 'Customer Advance Payment',
+          createdById: userId || null,
+        },
+      });
+      await SyncQueueService.enqueueCreate(tx, 'AdvanceTransaction', adv.id, adv, 2);
+      return adv;
+    });
+
+    NotificationService.create({
+      category: 'khata',
+      title: 'Customer Advance Received',
+      message: `Advance of Rs. ${advAmount.toLocaleString()} received from ${customer.name} via ${paymentMethod}.`,
+      metadata: { customerId: customer.id, customerName: customer.name, amount: advAmount, paymentMethod },
+    }).catch(() => {});
+
+    return {
+      success: true,
+      statusCode: 201,
+      message: `Advance of Rs. ${advAmount.toLocaleString()} recorded for ${customer.name}.`,
+      data: created,
+    };
+  }
+
+  /**
+   * Toggle yellow payment reminder warning flag for a customer
+   */
+  static async updatePaymentReminder(id: number, paymentReminder: boolean) {
+    const existing = await prisma.customer.findUnique({ where: { id } });
+    if (!existing) {
+      return {
+        success: false,
+        statusCode: 404,
+        message: 'Customer not found.'
+      };
+    }
+
+    const customer = await prisma.$transaction(async (tx) => {
+      const updated = await tx.customer.update({
+        where: { id },
+        data: { paymentReminder: Boolean(paymentReminder) }
+      });
+      await SyncQueueService.enqueueUpdate(tx, 'Customer', updated.id, updated, 0);
+      return updated;
+    });
+
+    return {
+      success: true,
+      statusCode: 200,
+      message: paymentReminder
+        ? 'Payment reminder warning enabled.'
+        : 'Payment reminder warning cleared.',
+      data: customer
     };
   }
 }

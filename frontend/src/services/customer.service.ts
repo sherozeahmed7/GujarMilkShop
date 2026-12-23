@@ -9,6 +9,7 @@ export interface CreateCustomerPayload {
   /** Optional existing dues — shows in Previous column */
   openingBalance?: number;
   customMilkRate?: number | null;
+  customYogurtRate?: number | null;
 }
 
 export interface UpdateCustomerPayload {
@@ -18,6 +19,7 @@ export interface UpdateCustomerPayload {
   customerType?: 'daily_ledger' | 'monthly_ledger';
   openingBalance?: number;
   customMilkRate?: number | null;
+  customYogurtRate?: number | null;
 }
 
 export interface CustomerListFilters {
@@ -27,7 +29,7 @@ export interface CustomerListFilters {
   /** When true, only customers with open dues (legacy) */
   dues?: boolean;
   /** pending | paid | all — Paid/Pending filter for Khata Ledger */
-  duesStatus?: 'pending' | 'paid' | 'all';
+  duesStatus?: 'pending' | 'paid' | 'all' | 'last_month' | 'excluding_this_month';
   fromDate?: string;
   toDate?: string;
 }
@@ -141,6 +143,14 @@ export const customerService = {
   },
 
   /**
+   * PATCH /api/customers/:id/payment-reminder — Toggle yellow payment warning
+   */
+  updatePaymentReminder: async (id: number, paymentReminder: boolean): Promise<ApiCustomer> => {
+    const response = await apiClient.patch(`/customers/${id}/payment-reminder`, { paymentReminder });
+    return response.data as ApiCustomer;
+  },
+
+  /**
    * POST /api/customers/:id/settle-all — clear all ledger dues
    */
   settleAll: async (
@@ -153,6 +163,23 @@ export const customerService = {
       paymentMethod,
       ...(amount !== undefined ? { amount } : {}),
       ...(discount !== undefined && discount > 0 ? { discount } : {}),
+    });
+    return response.data;
+  },
+
+  /**
+   * POST /api/customers/:id/advance — receive advance payment (only when dues are 0)
+   */
+  receiveAdvance: async (
+    id: number,
+    paymentMethod: 'cash' | 'online',
+    amount: number,
+    notes?: string
+  ): Promise<unknown> => {
+    const response = await apiClient.post(`/customers/${id}/advance`, {
+      paymentMethod,
+      amount,
+      ...(notes ? { notes } : {}),
     });
     return response.data;
   },

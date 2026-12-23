@@ -192,6 +192,60 @@ router.get('/', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudA
   }
 });
 
+// GET /api/sales/ledger-history/:customerId
+router.get('/ledger-history/:customerId', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const customerId = req.params.customerId;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(customerId);
+    const custRes = await queryWithRetry(
+      `SELECT id, local_id FROM customers WHERE ${isUuid ? 'id' : 'local_id::text'} = $1 LIMIT 1`,
+      [customerId]
+    );
+    const lookupIds = [customerId];
+    if (custRes.rows[0]) {
+      if (custRes.rows[0].local_id !== undefined && custRes.rows[0].local_id !== null) {
+        lookupIds.push(String(custRes.rows[0].local_id));
+      }
+      lookupIds.push(String(custRes.rows[0].id));
+    }
+
+    const result = await queryWithRetry(`
+      SELECT * FROM activity_logs
+      WHERE module = 'MILK_LEDGER' AND entity_id = ANY($1::text[])
+      ORDER BY timestamp DESC
+      LIMIT 100
+    `, [Array.from(new Set(lookupIds))]);
+
+    const history = result.rows.map((log: any) => {
+      let parsed: any = {};
+      try {
+        parsed = JSON.parse(log.description);
+      } catch {
+        parsed = {};
+      }
+      return {
+        id: String(log.local_id || log.id),
+        action: log.action,
+        date: parsed.date || new Date(log.timestamp).toISOString().slice(0, 10),
+        product: parsed.product || 'Milk',
+        oldQty: Number(parsed.oldQty ?? 0),
+        oldRate: Number(parsed.oldRate ?? 0),
+        oldAmount: Number(parsed.oldAmount ?? 0),
+        newQty: parsed.newQty !== undefined ? Number(parsed.newQty) : undefined,
+        newRate: parsed.newRate !== undefined ? Number(parsed.newRate) : undefined,
+        newAmount: parsed.newAmount !== undefined ? Number(parsed.newAmount) : undefined,
+        changedBy: log.user,
+        changedByRole: log.user_role,
+        timestamp: new Date(log.timestamp).toISOString(),
+      };
+    });
+
+    return ApiResponse.success(res, 'Ledger history fetched', history, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/sales/:id - Sale details with items and payments
 router.get('/:id', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
   try {
@@ -262,6 +316,127 @@ router.post('/:id/settle', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (
       remainingBalance: newRemaining,
       status: newStatus,
     }, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PUT /api/sales/:id - Update ledger sale entry quantity/rate
+router.put('/:id', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const saleId = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(saleId);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+
+    const quantity = Number(req.body?.quantity);
+    const rate = Number(req.body?.rate);
+    if (!Number.isFinite(quantity) || quantity <= 0 || !Number.isFinite(rate) || rate < 0) {
+      return ApiResponse.error(res, 'Valid quantity (> 0) and rate (>= 0) are required', 400);
+    }
+
+    const saleRes = await queryWithRetry(`SELECT * FROM sales WHERE ${whereField} = $1 LIMIT 1`, [saleId]);
+    if (saleRes.rows.length === 0) {
+      return ApiResponse.error(res, 'Sale entry not found', 404);
+    }
+    const existing = saleRes.rows[0];
+    const itemsRes = await queryWithRetry('SELECT * FROM sale_items WHERE sale_uuid = $1 ORDER BY id ASC', [existing.id]);
+    const oldItem = itemsRes.rows[0];
+
+    const newTotal = Math.round(quantity * rate * 100) / 100;
+    const paid = Number(existing.paid_amount || 0);
+    const newRemaining = Math.max(0, Math.round((newTotal - paid) * 100) / 100);
+    const newStatus = newRemaining <= 0 ? 'paid' : paid > 0 ? 'partial' : 'pending';
+
+    if (oldItem) {
+      await queryWithRetry(
+        'UPDATE sale_items SET quantity = $1, unit_price = $2, total_price = $3, updated_at = NOW() WHERE id = $4',
+        [quantity, rate, newTotal, oldItem.id]
+      );
+    }
+    const updatedRes = await queryWithRetry(
+      'UPDATE sales SET total_amount = $1, remaining_balance = $2, status = $3, updated_at = NOW() WHERE id = $4 RETURNING *',
+      [newTotal, newRemaining, newStatus, existing.id]
+    );
+    const updated = updatedRes.rows[0];
+    updated.items = (await queryWithRetry('SELECT * FROM sale_items WHERE sale_uuid = $1 ORDER BY id ASC', [existing.id])).rows;
+
+    if (existing.customer_uuid) {
+      const custRes = await queryWithRetry('SELECT local_id FROM customers WHERE id = $1 LIMIT 1', [existing.customer_uuid]);
+      const entityId = String(custRes.rows[0]?.local_id ?? existing.customer_uuid);
+      const maxIdRes = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM activity_logs');
+      await queryWithRetry(`
+        INSERT INTO activity_logs (id, local_id, device_id, timestamp, "user", user_role, action, module, description, entity_id, status, created_at, updated_at)
+        VALUES ($1, $2, 'web-portal', NOW(), $3, $4, 'EDITED', 'MILK_LEDGER', $5, $6, 'SUCCESS', NOW(), NOW())
+      `, [
+        crypto.randomUUID(),
+        maxIdRes.rows[0]?.next_id || 1,
+        req.user?.name || req.user?.email || 'Admin',
+        req.user?.role || 'USER',
+        JSON.stringify({
+          saleId: existing.local_id ?? existing.id,
+          date: new Date(existing.created_at).toISOString().slice(0, 10),
+          product: oldItem?.item_name || 'Milk',
+          oldQty: oldItem ? Number(oldItem.quantity) : 0,
+          oldRate: oldItem ? Number(oldItem.unit_price) : 0,
+          oldAmount: Number(existing.total_amount || 0),
+          newQty: quantity,
+          newRate: rate,
+          newAmount: newTotal,
+        }),
+        entityId,
+      ]).catch(() => {});
+    }
+
+    return ApiResponse.success(res, 'Sale entry updated', updated, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// DELETE /api/sales/:id - Delete sale entry and its items/payments
+router.delete('/:id', requireAnyCloudScreen(ALLOWED_SALES_SCREENS), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const saleId = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(saleId);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+
+    const saleRes = await queryWithRetry(`SELECT * FROM sales WHERE ${whereField} = $1 LIMIT 1`, [saleId]);
+    if (saleRes.rows.length === 0) {
+      return ApiResponse.error(res, 'Sale entry not found', 404);
+    }
+    const existing = saleRes.rows[0];
+    const itemsRes = await queryWithRetry('SELECT * FROM sale_items WHERE sale_uuid = $1 ORDER BY id ASC', [existing.id]);
+    const oldItem = itemsRes.rows[0];
+
+    await queryWithRetry('DELETE FROM sale_items WHERE sale_uuid = $1', [existing.id]);
+    await queryWithRetry('DELETE FROM payments WHERE sale_uuid = $1', [existing.id]);
+    await queryWithRetry('DELETE FROM sales WHERE id = $1', [existing.id]);
+
+    if (existing.customer_uuid) {
+      const custRes = await queryWithRetry('SELECT local_id FROM customers WHERE id = $1 LIMIT 1', [existing.customer_uuid]);
+      const entityId = String(custRes.rows[0]?.local_id ?? existing.customer_uuid);
+      const maxIdRes = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM activity_logs');
+      await queryWithRetry(`
+        INSERT INTO activity_logs (id, local_id, device_id, timestamp, "user", user_role, action, module, description, entity_id, status, created_at, updated_at)
+        VALUES ($1, $2, 'web-portal', NOW(), $3, $4, 'DELETED', 'MILK_LEDGER', $5, $6, 'SUCCESS', NOW(), NOW())
+      `, [
+        crypto.randomUUID(),
+        maxIdRes.rows[0]?.next_id || 1,
+        req.user?.name || req.user?.email || 'Admin',
+        req.user?.role || 'USER',
+        JSON.stringify({
+          saleId: existing.local_id ?? existing.id,
+          date: new Date(existing.created_at).toISOString().slice(0, 10),
+          product: oldItem?.item_name || 'Milk',
+          oldQty: oldItem ? Number(oldItem.quantity) : 0,
+          oldRate: oldItem ? Number(oldItem.unit_price) : 0,
+          oldAmount: Number(existing.total_amount || 0),
+        }),
+        entityId,
+      ]).catch(() => {});
+    }
+
+    return ApiResponse.success(res, 'Sale entry deleted', { id: existing.local_id ?? existing.id }, 200);
   } catch (err) {
     next(err);
   }

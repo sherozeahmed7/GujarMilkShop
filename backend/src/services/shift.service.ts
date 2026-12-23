@@ -148,7 +148,11 @@ async function expectedCash(shift: {
     shift.openingCash +
       payments.reduce((sum, payment) => sum + payment.amount, 0) -
       (expenseCashOut._sum.amount || 0) -
-      (supplierCashOut._sum.amount || 0)
+      (supplierCashOut._sum.amount || 0) +
+      ((await prisma.advanceTransaction.aggregate({
+        where: { shiftId: shift.id, partyType: 'customer', transactionType: 'ADVANCE_IN', method: 'cash' },
+        _sum: { amount: true },
+      }))._sum.amount || 0)
   );
 }
 
@@ -502,6 +506,24 @@ export class ShiftService {
       });
     }
 
+    const customerAdvances = await prisma.advanceTransaction.findMany({
+      where: { shiftId: shift.id, partyType: 'customer', transactionType: 'ADVANCE_IN', method: 'cash' },
+    });
+    for (const adv of customerAdvances) {
+      rawItems.push({
+        id: 'adv-' + adv.id,
+        timestamp: adv.createdAt.toISOString(),
+        rawTime: adv.createdAt.getTime(),
+        flowType: 'CASH_IN',
+        category: 'Customer Advance',
+        description: adv.notes || 'Customer Advance Payment',
+        party: adv.customerId ? 'Customer #' + adv.customerId : 'Customer',
+        cashIn: Number(adv.amount) || 0,
+        cashOut: 0,
+        referenceId: 'ADV-' + adv.id,
+      });
+    }
+
     rawItems.sort((a, b) => {
       if (a.rawTime !== b.rawTime) return a.rawTime - b.rawTime;
       if (a.category === 'Opening Cash') return -1;
@@ -530,7 +552,8 @@ export class ShiftService {
       .reduce((s, p) => s + Number(p.amount), 0);
     const supplierTotal = supplierPayments.reduce((s, sp) => s + Number(sp.amount), 0);
     const expenseTotal = expensePayments.reduce((s, ep) => s + Number(ep.amount), 0);
-    const totalCashIn = money(openCash + walkInTotal + khataTotal);
+    const advanceCashInTotal = customerAdvances.reduce((s, a) => s + Number(a.amount), 0);
+    const totalCashIn = money(openCash + walkInTotal + khataTotal + advanceCashInTotal);
     const totalCashOut = money(supplierTotal + expenseTotal);
 
     return {

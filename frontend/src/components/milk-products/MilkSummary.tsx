@@ -49,10 +49,10 @@ export const MilkSummary: React.FC<Props> = ({ stock, periodLabel = 'today' }) =
   const gheeProduced = stock.gheeProduced ?? 0;
   const gheeClosing = stock.gheeClosing ?? 0;
   const gheeRate = stock.gheeRatePerKg ?? 0;
-  const gheeCostPerKg = stock.gheeCostPerKg ?? (butterCostPerKg > 0 ? Math.round(butterCostPerKg * 1.25) : 0);
-  const effectiveGheeKg = gheeProduced > 0 ? gheeProduced : gheeClosing;
-  const gheeTotalCost = stock.gheeTotalCost ?? Math.round(effectiveGheeKg * gheeCostPerKg);
-  const gheeTotalSellValue = stock.gheeTotalSellValue ?? Math.round(effectiveGheeKg * gheeRate);
+  const hasGheeConversion = butterConverted > 0 && gheeProduced > 0;
+  const gheeCostPerKg = stock.gheeCostPerKg ?? (hasGheeConversion && butterCostPerKg > 0 ? Math.round((butterConverted * butterCostPerKg) / gheeProduced) : 0);
+  const gheeTotalCost = stock.gheeTotalCost ?? (hasGheeConversion ? Math.round(gheeProduced * gheeCostPerKg) : 0);
+  const gheeTotalSellValue = stock.gheeTotalSellValue ?? (gheeProduced > 0 ? Math.round(gheeProduced * gheeRate) : 0);
 
   return (
     <div className="space-y-4">
@@ -239,7 +239,8 @@ export const MilkSummary: React.FC<Props> = ({ stock, periodLabel = 'today' }) =
         </div>
       </div>
 
-      {/* ─── SECTION 4: GHEE VALUATION CARDS ─── */}
+      {/* ─── SECTION 4: GHEE VALUATION CARDS (only shown when butter is converted to ghee) ─── */}
+      {(butterConverted > 0 || gheeProduced > 0) && (
       <div>
         <h4 className="text-xs font-bold uppercase tracking-wider text-slate-500 dark:text-[#8ba895] mb-2 px-1">
           Ghee Valuation & Conversion
@@ -294,6 +295,7 @@ export const MilkSummary: React.FC<Props> = ({ stock, periodLabel = 'today' }) =
           </div>
         </div>
       </div>
+      )}
     </div>
   );
 };

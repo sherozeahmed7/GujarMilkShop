@@ -96,4 +96,11 @@ export const supplierService = {
     const data = Array.isArray(response.data) ? response.data[0] : response.data;
     return mapPayment(data);
   },
+  async giveAdvance(
+    supplierId: string,
+    payload: { amount: number; method?: 'cash' | 'online'; date?: string; notes?: string }
+  ): Promise<unknown> {
+    const response = await apiClient.post(`/suppliers/${supplierId}/advance`, payload);
+    return response.data;
+  },
 };

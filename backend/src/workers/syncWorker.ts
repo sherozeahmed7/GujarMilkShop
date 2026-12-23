@@ -1,6 +1,25 @@
 import { prisma } from '../config/database';
 import axios from 'axios';
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+
+function writeSyncErrorLog(message: string, meta?: Record<string, unknown>) {
+  try {
+    const logDir = path.join(process.cwd(), 'logs');
+    if (!fs.existsSync(logDir)) {
+      fs.mkdirSync(logDir, { recursive: true });
+    }
+    const line = JSON.stringify({
+      timestamp: new Date().toISOString(),
+      message,
+      ...(meta ? { meta } : {}),
+    });
+    fs.appendFileSync(path.join(logDir, 'sync-errors.log'), line + '\n', 'utf8');
+  } catch {
+    // ignore file logging errors
+  }
+}
 
 let isSyncing = false;
 
@@ -170,7 +189,28 @@ export async function processSyncQueue() {
 
     // 7. Handle Results
     if (apiError) {
-      console.error('[SYNC WORKER] Network or API error:', apiError.message);
+      const responseDetail = apiError.response?.data
+        ? (typeof apiError.response.data === 'string'
+            ? apiError.response.data
+            : JSON.stringify(apiError.response.data))
+        : '';
+      const fullError = responseDetail
+        ? `${apiError.message} — ${responseDetail}`.slice(0, 500)
+        : apiError.message;
+
+      console.error('[SYNC WORKER] Network or API error:', fullError);
+      writeSyncErrorLog(fullError, {
+        batchId,
+        apiUrl: API_URL,
+        status: apiError.response?.status,
+        code: apiError.code,
+        eventCount: eventsToProcess.length,
+        sampleEntities: eventsToProcess.slice(0, 5).map((e) => ({
+          entityType: e.entityType,
+          localId: e.localId,
+          operation: e.operation,
+        })),
+      });
       
       const isPermanentApiError = apiError.response && apiError.response.status === 400;
 
@@ -179,7 +219,7 @@ export async function processSyncQueue() {
           // Permanent failure (e.g. validation error)
           await prisma.syncQueue.update({
             where: { eventUuid: event.eventUuid },
-            data: { status: 'FAILED', error: apiError.message }
+            data: { status: 'FAILED', error: fullError }
           });
         } else {
           // Retryable error (network, 5xx)
@@ -187,14 +227,14 @@ export async function processSyncQueue() {
           if (newRetryCount >= 5) {
             await prisma.syncQueue.update({
               where: { eventUuid: event.eventUuid },
-              data: { status: 'FAILED', error: 'Max retries reached: ' + apiError.message, retryCount: newRetryCount }
+              data: { status: 'FAILED', error: 'Max retries reached: ' + fullError, retryCount: newRetryCount }
             });
           } else {
             await prisma.syncQueue.update({
               where: { eventUuid: event.eventUuid },
               data: { 
                 status: 'PENDING', 
-                error: apiError.message, 
+                error: fullError, 
                 retryCount: newRetryCount,
                 nextRetryAt: calculateNextRetry(newRetryCount)
               }

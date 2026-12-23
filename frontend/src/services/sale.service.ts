@@ -22,6 +22,8 @@ export interface CreateSalePayload {
   checkoutUuid?: string;
   tokenNumber?: number;
   createdById?: number;
+  /** Optional YYYY-MM-DD date for backdated ledger entries */
+  saleDate?: string;
 }
 
 export interface SaleItem {
@@ -211,5 +213,45 @@ export const saleService = {
       ...(amount !== undefined ? { amount } : {}),
     });
     return response.data as SaleRecord;
+  },
+
+  /**
+   * PUT /api/sales/:id — update quantity and rate of a sale entry
+   */
+  updateSale: async (
+    id: number,
+    payload: { quantity: number; rate: number }
+  ): Promise<SaleRecord> => {
+    const response = await apiClient.put(`/sales/${id}`, payload);
+    return response.data as SaleRecord;
+  },
+
+  /**
+   * DELETE /api/sales/:id — delete a sale entry
+   */
+  deleteSale: async (id: number): Promise<void> => {
+    await apiClient.delete(`/sales/${id}`);
+  },
+
+  /**
+   * GET /api/sales/ledger-history/:customerId — entry edit/delete audit history
+   */
+  getLedgerHistory: async (customerId: number): Promise<Array<{
+    id: string;
+    action: 'EDITED' | 'DELETED';
+    date: string;
+    product: string;
+    oldQty: number;
+    oldRate: number;
+    oldAmount: number;
+    newQty?: number;
+    newRate?: number;
+    newAmount?: number;
+    changedBy?: string;
+    changedByRole?: string;
+    timestamp: string;
+  }>> => {
+    const response = await apiClient.get(`/sales/ledger-history/${customerId}`);
+    return (response.data as any[]) || [];
   },
 };

@@ -33,6 +33,8 @@ export interface CreateSalePayload {
   customerPhone?: string;
   checkoutUuid?: string;
   tokenNumber?: number;
+  /** Optional YYYY-MM-DD date for backdated ledger entries */
+  saleDate?: string;
 }
 
 function money(n: number): number {
@@ -158,7 +160,14 @@ async function assertButterGheeInventoryStock(
   return { ok: true };
 }
 
-async function recordInventorySale(tx: any, saleId: number, items: SaleItemInput[], userId?: number) {
+async function recordInventorySale(
+  tx: any,
+  saleId: number,
+  items: SaleItemInput[],
+  userId?: number,
+  customDate?: Date,
+  isBackdated = false
+) {
   const shift = await tx.shift.findFirst({ where: { status: 'Open' }, orderBy: { openedAt: 'asc' }, select: { id: true } });
 
   // Merge same itemName into one stock movement
@@ -191,10 +200,11 @@ async function recordInventorySale(tx: any, saleId: number, items: SaleItemInput
             productId: product.id,
             quantity: money(-quantity),
             movementType: 'SALE',
-            source: 'Point of Sale',
+            source: isBackdated ? 'Manual Ledger Entry' : 'Point of Sale',
             reference,
             userId,
             shiftId: shift?.id,
+            ...(customDate ? { date: customDate } : {}),
             cloudUuid: movementCloudUuid,
           },
         });
@@ -508,8 +518,34 @@ export class SaleService {
       customerId,
       customerName,
       customerPhone,
-      checkoutUuid
+      checkoutUuid,
+      saleDate
     } = payload;
+
+    let customCreatedAt: Date | undefined;
+    let isBackdatedEntry = false;
+    if (saleDate && typeof saleDate === 'string' && saleDate.trim()) {
+      const trimmed = saleDate.trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: 'Invalid saleDate format. Expected YYYY-MM-DD.'
+        };
+      }
+      const [y, m, d] = trimmed.split('-').map(Number);
+      const now = new Date();
+      const todayKey = localDateKey(now);
+      if (trimmed > todayKey) {
+        return {
+          success: false,
+          statusCode: 400,
+          message: 'saleDate cannot be in the future.'
+        };
+      }
+      isBackdatedEntry = trimmed < todayKey;
+      customCreatedAt = trimmed === todayKey ? now : new Date(y, m - 1, d, 12, 0, 0, 0);
+    }
 
     const discountVal = discountAmount !== undefined && !Number.isNaN(Number(discountAmount))
       ? Math.max(0, money(Number(discountAmount)))
@@ -709,6 +745,7 @@ export class SaleService {
               status: 'paid',
               tokenNumber,
               createdById: userId || null,
+              ...(customCreatedAt ? { createdAt: customCreatedAt } : {}),
               cloudUuid: saleCloudUuid,
               items: { create: itemsWithUuids },
               payments: {
@@ -723,7 +760,7 @@ export class SaleService {
             include: { items: true, payments: true }
           });
           await deductF2Stock(tx, payload);
-          await recordInventorySale(tx, created.id, normalizedItems, userId);
+          await recordInventorySale(tx, created.id, normalizedItems, userId, customCreatedAt, isBackdatedEntry);
 
           const syncEvents: Array<{
             entityType: string;
@@ -999,6 +1036,18 @@ export class SaleService {
 
           const paymentCloudUuid = crypto.randomUUID();
 
+          // Check available customer advance balance inside the transaction
+          const advRows = await tx.advanceTransaction.findMany({
+            where: { partyType: 'customer', customerId: customer.id },
+            select: { transactionType: true, amount: true },
+          });
+          const advIn = advRows.filter((r) => r.transactionType === 'ADVANCE_IN').reduce((s, r) => s + r.amount, 0);
+          const advUsed = advRows.filter((r) => r.transactionType === 'ADVANCE_USED').reduce((s, r) => s + r.amount, 0);
+          const availableAdvance = money(Math.max(0, advIn - advUsed));
+          const deductFromAdvance = availableAdvance > 0 ? money(Math.min(availableAdvance, total)) : 0;
+          const netRemaining = money(total - deductFromAdvance);
+          const ledgerStatus = netRemaining <= 0 ? 'paid' : deductFromAdvance > 0 ? 'partial' : 'pending';
+
           const created = await tx.sale.create({
             data: {
               saleType: saleType as SaleType,
@@ -1006,27 +1055,49 @@ export class SaleService {
               customerName: customer.name,
               customerPhone: customer.phone || null,
               totalAmount: total,
-              paidAmount: 0,
+              paidAmount: deductFromAdvance,
               discountAmount: discountVal,
-              remainingBalance: total,
-              status: 'pending',
+              remainingBalance: netRemaining,
+              status: ledgerStatus,
               tokenNumber,
               createdById: userId || null,
+              ...(customCreatedAt ? { createdAt: customCreatedAt } : {}),
               cloudUuid: saleCloudUuid,
               items: { create: itemsWithUuids },
               payments: {
                 create: {
-                  method: 'cash',
-                  amount: 0,
-                  status: 'pending',
+                  method: deductFromAdvance > 0 ? 'advance' : 'cash',
+                  amount: deductFromAdvance,
+                  status: deductFromAdvance > 0 ? 'completed' : 'pending',
                   cloudUuid: paymentCloudUuid,
+                  ...(customCreatedAt ? { createdAt: customCreatedAt } : {}),
                 }
               }
             },
             include: { items: true, payments: true, customer: true }
           });
+
+          let advanceUsedTx: any = null;
+          if (deductFromAdvance > 0) {
+            const advCloudUuid = crypto.randomUUID();
+            advanceUsedTx = await tx.advanceTransaction.create({
+              data: {
+                partyType: 'customer',
+                customerId: customer.id,
+                transactionType: 'ADVANCE_USED',
+                amount: deductFromAdvance,
+                method: 'advance',
+                date: localDateKey(created.createdAt),
+                saleId: created.id,
+                notes: `Deducted from advance for Bill #${created.id}`,
+                createdById: userId || null,
+                cloudUuid: advCloudUuid,
+              },
+            });
+          }
+
           await deductF2Stock(tx, payload);
-          await recordInventorySale(tx, created.id, normalizedItems, userId);
+          await recordInventorySale(tx, created.id, normalizedItems, userId, customCreatedAt, isBackdatedEntry);
 
           const syncEvents: Array<{
             entityType: string;
@@ -1045,6 +1116,17 @@ export class SaleService {
               layer: 1,
             }
           ];
+
+          if (advanceUsedTx) {
+            syncEvents.push({
+              entityType: 'AdvanceTransaction',
+              localId: advanceUsedTx.id,
+              cloudUuid: advanceUsedTx.cloudUuid,
+              operation: 'CREATE',
+              payload: advanceUsedTx,
+              layer: 2,
+            });
+          }
 
           for (const item of created.items) {
             syncEvents.push({

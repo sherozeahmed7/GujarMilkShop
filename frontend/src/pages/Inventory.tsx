@@ -1,4 +1,5 @@
 import React, { useState } from 'react';
+import { ProductPaySupplierModal, ProductSupplierLedgerModal } from '../components/inventory/ProductSupplierModals';
 import { Package, ShoppingCart, Activity, Plus } from 'lucide-react';
 import { useInventory } from '../hooks/useInventory';
 import { InventorySummaryCards } from '../components/inventory/InventorySummaryCards';
@@ -48,6 +49,8 @@ export const Inventory: React.FC = () => {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [adjustingStockProduct, setAdjustingStockProduct] = useState<Product | null>(null);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [paySupplierProduct, setPaySupplierProduct] = useState<Product | null>(null);
+  const [ledgerProduct, setLedgerProduct] = useState<Product | null>(null);
 
   const handleAction = (message: string) => {
     setShowToast(message);
@@ -138,6 +141,8 @@ export const Inventory: React.FC = () => {
             }}
             onEditClick={(product) => setEditingProduct(product)}
             onDeleteClick={(product) => setDeletingProduct(product)}
+            onPaySupplierClick={(product) => setPaySupplierProduct(product)}
+            onLedgerClick={(product) => setLedgerProduct(product)}
           />
         )}
 
@@ -197,6 +202,27 @@ export const Inventory: React.FC = () => {
               .then(() => handleAction(`"${deletingProduct.name}" deleted successfully`))
               .catch((err: any) => handleAction(err?.message || 'Delete failed'));
             setDeletingProduct(null);
+          }}
+        />
+      )}
+
+      {paySupplierProduct && (
+        <ProductPaySupplierModal
+          product={paySupplierProduct}
+          onClose={() => setPaySupplierProduct(null)}
+          onSaved={() => {}}
+        />
+      )}
+
+      {ledgerProduct && (
+        <ProductSupplierLedgerModal
+          product={ledgerProduct}
+          stockInRecords={stockInRecords}
+          onClose={() => setLedgerProduct(null)}
+          onPayClick={() => {
+            const p = ledgerProduct;
+            setLedgerProduct(null);
+            setPaySupplierProduct(p);
           }}
         />
       )}

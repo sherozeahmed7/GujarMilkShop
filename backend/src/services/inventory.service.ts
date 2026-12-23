@@ -133,10 +133,12 @@ export class InventoryService {
 
   static async productView(product: any, movements: any[] = [], rate: any = null) {
     const stock = money(movements.reduce((sum, movement) => sum + movement.quantity, 0));
-    const cost = averageInventoryCost(movements);
     // Standard products (milk/yogurt/lassi/butter/ghee) use the live DailyRate.
     // All other products fall back to the stored sellPrice on the product row.
     const dynamicRate = rateFor(product.name, rate);
+    const isMilk = product.name.trim().toLowerCase().includes('milk') || (product.code || '').trim().toUpperCase() === 'MILK';
+    const rawCost = averageInventoryCost(movements);
+    const cost = rawCost > 0 ? rawCost : (!isMilk && dynamicRate > 0 ? dynamicRate : 0);
     const sellPrice = dynamicRate > 0 ? dynamicRate : (product.sellPrice || 0);
     const status = stock <= 0 ? 'Out of Stock' : stock <= product.lowStockThreshold ? 'Warning: Low' : 'In Stock';
     return { ...product, stock, cost, sellPrice, status, tags: [] };
@@ -204,6 +206,22 @@ export class InventoryService {
           },
         });
         await SyncQueueService.enqueueCreate(tx, 'InventoryProduct', created.id, created, 0);
+
+        if (effectiveCost > 0 && dynamicRate === 0) {
+          const initMove = await tx.inventoryMovement.create({
+            data: {
+              productId: created.id,
+              quantity: 0,
+              movementType: 'OPENING',
+              source: 'Initial Product Cost',
+              reference: `init-cost-${created.id}`,
+              unitCost: effectiveCost,
+              date: created.createdAt,
+            },
+          });
+          await SyncQueueService.enqueueCreate(tx, 'InventoryMovement', initMove.id, initMove, 2);
+        }
+
         return created;
       });
 
@@ -246,6 +264,33 @@ export class InventoryService {
         },
       });
       await SyncQueueService.enqueueUpdate(tx, 'InventoryProduct', updated.id, updated, 0);
+
+      if (payload.cost !== undefined && Number(payload.cost) > 0) {
+        const costVal = money(Number(payload.cost));
+        const ref = `init-cost-${id}`;
+        const existingInit = await tx.inventoryMovement.findUnique({ where: { reference: ref } });
+        if (existingInit) {
+          const updatedMove = await tx.inventoryMovement.update({
+            where: { id: existingInit.id },
+            data: { unitCost: costVal },
+          });
+          await SyncQueueService.enqueueUpdate(tx, 'InventoryMovement', updatedMove.id, updatedMove, 2);
+        } else {
+          const createdMove = await tx.inventoryMovement.create({
+            data: {
+              productId: id,
+              quantity: 0,
+              movementType: 'OPENING',
+              source: 'Initial Product Cost',
+              reference: ref,
+              unitCost: costVal,
+              date: updated.createdAt,
+            },
+          });
+          await SyncQueueService.enqueueCreate(tx, 'InventoryMovement', createdMove.id, createdMove, 2);
+        }
+      }
+
       return updated;
     });
     return { success: true, statusCode: 200, data: await this.productView(product, await prisma.inventoryMovement.findMany({ where: { productId: id }, select: { quantity: true, unitCost: true } }), await this.currentRate()) };

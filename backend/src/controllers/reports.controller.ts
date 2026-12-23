@@ -47,6 +47,192 @@ function fillDailyTrend(from: string, to: string, byDate: Record<string, number>
 }
 
 // ── EXPENSES REPORT ───────────────────────────────────────────────────────────
+async function fetchBackdatedKhataSummary(start: Date, end: Date) {
+  const manualMovements = await prisma.inventoryMovement.findMany({
+    where: {
+      source: 'Manual Ledger Entry',
+      reference: { startsWith: 'sale-' },
+      OR: [
+        { date: { gte: start, lte: end } },
+        { createdAt: { gte: start, lte: end } },
+      ],
+    },
+    select: { reference: true, createdAt: true },
+    orderBy: { createdAt: 'desc' },
+  });
+
+  const addedAtBySaleId = new Map<number, Date>();
+  for (const m of manualMovements) {
+    const match = /^sale-(\d+)-/.exec(m.reference || '');
+    if (!match) continue;
+    const sId = Number(match[1]);
+    if (sId > 0 && !addedAtBySaleId.has(sId)) {
+      addedAtBySaleId.set(sId, m.createdAt);
+    }
+  }
+
+  const backdatedSaleIds = Array.from(addedAtBySaleId.keys());
+  const backdatedSales: Array<any> = [];
+  for (let i = 0; i < backdatedSaleIds.length; i += 500) {
+    const chunk = backdatedSaleIds.slice(i, i + 500);
+    const rows = await prisma.sale.findMany({
+      where: { id: { in: chunk } },
+      include: {
+        items: true,
+        customer: { select: { name: true, phone: true } },
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+    backdatedSales.push(...rows.filter((s) => s.status !== 'voided'));
+  }
+
+  let totalAmount = 0;
+  let totalQty = 0;
+  const list = backdatedSales.map((s) => {
+    const qty = (s.items || []).reduce((sum: number, item: any) => sum + (Number(item.quantity) || 0), 0);
+    totalAmount = money(totalAmount + (Number(s.totalAmount) || 0));
+    totalQty = Math.round((totalQty + qty) * 1000) / 1000;
+    const addedAt = addedAtBySaleId.get(s.id) || s.createdAt;
+    const itemNames = (s.items || []).map((it: any) => it.itemName).join(', ');
+    return {
+      id: s.id,
+      customerId: s.customerId,
+      entryDate: toYMD(s.createdAt),
+      addedAt: toYMD(addedAt),
+      customerName: s.customer?.name || s.customerName || 'Khata Customer',
+      customerPhone: s.customer?.phone || s.customerPhone || '',
+      itemNames,
+      itemsSummary: (s.items || []).map((it: any) => `${it.itemName} (${Number(it.quantity).toFixed(2)} kg)`).join(', '),
+      quantity: Math.round(qty * 1000) / 1000,
+      totalAmount: money(Number(s.totalAmount) || 0),
+    };
+  });
+
+  return {
+    totalAmount,
+    totalQty,
+    count: list.length,
+    list,
+  };
+}
+
+async function fetchCustomerAdvanceReport(
+  from: string,
+  to: string,
+  customers: Array<{ id: number; name: string; phone: string | null }>
+) {
+  const allAdvRows = await prisma.advanceTransaction.findMany({
+    where: { partyType: 'customer' },
+    orderBy: [{ date: 'desc' }, { id: 'desc' }],
+  });
+
+  const customerMap = new Map(customers.map((c) => [c.id, c]));
+  const usedSaleIds = Array.from(
+    new Set(allAdvRows.filter((r) => r.transactionType === 'ADVANCE_USED' && r.saleId).map((r) => r.saleId!))
+  );
+  const saleMap = new Map<number, { itemsSummary: string; qty: number }>();
+  for (let i = 0; i < usedSaleIds.length; i += 500) {
+    const chunk = usedSaleIds.slice(i, i + 500);
+    const sales = await prisma.sale.findMany({
+      where: { id: { in: chunk } },
+      include: { items: true },
+    });
+    for (const s of sales) {
+      const qty = (s.items || []).reduce((sum, it) => sum + (Number(it.quantity) || 0), 0);
+      const grouped = new Map<string, { label: string; qty: number; count: number }>();
+      for (const it of s.items || []) {
+        const raw = (it.itemName || 'Item').trim();
+        const key = raw.toLowerCase();
+        const label = raw.charAt(0).toUpperCase() + raw.slice(1);
+        const prev = grouped.get(key) || { label, qty: 0, count: 0 };
+        prev.qty = Math.round((prev.qty + (Number(it.quantity) || 0)) * 1000) / 1000;
+        prev.count += 1;
+        grouped.set(key, prev);
+      }
+      const itemsSummary = Array.from(grouped.values())
+        .map((g) => `${g.label}: ${g.qty.toFixed(2)} kg${g.count > 1 ? ` (${g.count}×)` : ''}`)
+        .join(', ');
+      saleMap.set(s.id, { itemsSummary, qty: Math.round(qty * 1000) / 1000 });
+    }
+  }
+
+  const byCustomer = new Map<
+    number,
+    {
+      customerId: number;
+      customerName: string;
+      customerPhone: string;
+      periodAdvanceReceived: number;
+      totalAdvanceReceived: number;
+      totalAdvanceUsed: number;
+      remainingAdvance: number;
+      milkSentQty: number;
+      deliveries: Array<{ date: string; saleId: number | null; itemsSummary: string; quantity: number; amount: number }>;
+    }
+  >();
+
+  let periodTotalReceived = 0;
+  let periodTotalUsed = 0;
+
+  for (const row of allAdvRows) {
+    if (!row.customerId) continue;
+    const cust = customerMap.get(row.customerId);
+    let entry = byCustomer.get(row.customerId);
+    if (!entry) {
+      entry = {
+        customerId: row.customerId,
+        customerName: cust?.name || `Customer #${row.customerId}`,
+        customerPhone: cust?.phone || '',
+        periodAdvanceReceived: 0,
+        totalAdvanceReceived: 0,
+        totalAdvanceUsed: 0,
+        remainingAdvance: 0,
+        milkSentQty: 0,
+        deliveries: [],
+      };
+      byCustomer.set(row.customerId, entry);
+    }
+
+    const inPeriod = row.date >= from && row.date <= to;
+    if (row.transactionType === 'ADVANCE_IN') {
+      entry.totalAdvanceReceived = money(entry.totalAdvanceReceived + row.amount);
+      if (inPeriod) {
+        entry.periodAdvanceReceived = money(entry.periodAdvanceReceived + row.amount);
+        periodTotalReceived = money(periodTotalReceived + row.amount);
+      }
+    } else if (row.transactionType === 'ADVANCE_USED') {
+      entry.totalAdvanceUsed = money(entry.totalAdvanceUsed + row.amount);
+      if (inPeriod) {
+        periodTotalUsed = money(periodTotalUsed + row.amount);
+      }
+      const saleInfo = row.saleId ? saleMap.get(row.saleId) : undefined;
+      const qty = saleInfo?.qty || 0;
+      entry.milkSentQty = Math.round((entry.milkSentQty + qty) * 1000) / 1000;
+      entry.deliveries.push({
+        date: row.date,
+        saleId: row.saleId,
+        itemsSummary: saleInfo?.itemsSummary || row.notes || 'Milk / Sale',
+        quantity: qty,
+        amount: money(row.amount),
+      });
+    }
+  }
+
+  const list = Array.from(byCustomer.values()).map((c) => ({
+    ...c,
+    remainingAdvance: money(Math.max(0, c.totalAdvanceReceived - c.totalAdvanceUsed)),
+  }));
+  list.sort((a, b) => b.totalAdvanceReceived - a.totalAdvanceReceived);
+
+  return {
+    totalAdvanceReceived: periodTotalReceived,
+    totalAdvanceUsed: periodTotalUsed,
+    totalRemainingAdvance: money(list.reduce((s, c) => s + c.remainingAdvance, 0)),
+    allTimeAdvanceReceived: money(list.reduce((s, c) => s + c.totalAdvanceReceived, 0)),
+    customers: list,
+  };
+}
+
 export class ReportsController {
   static async expenses(req: AuthenticatedRequest, res: Response, next: NextFunction) {
     try {
@@ -478,7 +664,7 @@ export class ReportsController {
       // --- PERFORMANCE FIX: load customers lightweight, fetch sales separately ---
       // Loading ALL sales for ALL customers via include was scanning the entire Sale table.
       // Instead we run 2 bounded queries and join in-memory.
-      const [customers, periodSalesRaw, allOutstandingSales] = await Promise.all([
+      const [customers, periodSalesRaw, allOutstandingSales, backdatedKhataSummary] = await Promise.all([
         prisma.customer.findMany({ orderBy: { name: 'asc' } }),
         // Period sales with payments (only for the requested date window)
         prisma.sale.findMany({
@@ -490,6 +676,7 @@ export class ReportsController {
           where: { customerId: { not: null }, remainingBalance: { gt: 0 } },
           select: { customerId: true, remainingBalance: true },
         }),
+        fetchBackdatedKhataSummary(fromDate, toDate),
       ]);
 
       // Build lookup maps indexed by customerId
@@ -525,6 +712,70 @@ export class ReportsController {
         byDate[key] = money((byDate[key] || 0) + s.totalAmount);
       }
 
+      const periodOnlinePaymentsRaw = await prisma.payment.findMany({
+        where: {
+          createdAt: { gte: from, lte: to },
+        },
+        include: {
+          sale: {
+            include: {
+              customer: { select: { id: true, name: true, phone: true } },
+              createdBy: { select: { id: true, name: true, role: true } },
+            },
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      const onlineMethods = new Set(['online', 'easypaisa', 'raast', 'bank', 'bank_transfer', 'jazzcash']);
+      const onlinePayments = periodOnlinePaymentsRaw.filter((p) =>
+        onlineMethods.has((p.method || '').toLowerCase())
+      );
+
+      const onlineByCustomer = new Map<number, {
+        customerId: number;
+        customerName: string;
+        customerPhone: string;
+        totalAmount: number;
+        count: number;
+        lastPaymentDate: string;
+      }>();
+
+      for (const p of onlinePayments) {
+        const custId = p.sale?.customerId || 0;
+        const existing = onlineByCustomer.get(custId) || {
+          customerId: custId,
+          customerName: p.sale?.customer?.name || 'Walk-in Customer',
+          customerPhone: p.sale?.customer?.phone || '',
+          totalAmount: 0,
+          count: 0,
+          lastPaymentDate: p.createdAt.toISOString(),
+        };
+        existing.totalAmount = money(existing.totalAmount + Number(p.amount || 0));
+        existing.count += 1;
+        if (p.createdAt.toISOString() > existing.lastPaymentDate) {
+          existing.lastPaymentDate = p.createdAt.toISOString();
+        }
+        onlineByCustomer.set(custId, existing);
+      }
+
+      const onlineCustomers = Array.from(onlineByCustomer.values()).sort(
+        (a, b) => b.totalAmount - a.totalAmount
+      );
+      const onlineTotalAmount = money(onlineCustomers.reduce((s, c) => s + c.totalAmount, 0));
+
+      const onlineTransactions = onlinePayments.map((p) => ({
+        id: p.id,
+        customerId: p.sale?.customerId || 0,
+        customerName: p.sale?.customer?.name || 'Walk-in Customer',
+        customerPhone: p.sale?.customer?.phone || '',
+        amount: money(Number(p.amount || 0)),
+        method: p.method || 'online',
+        role: p.sale?.createdBy?.role || 'USER',
+        recordedBy: p.sale?.createdBy?.name || 'Admin',
+        createdAt: p.createdAt.toISOString(),
+      }));
+
       return ApiResponse.success(res, 'Customer report.', {
         summary: {
           totalCustomers: customers.length,
@@ -536,6 +787,14 @@ export class ReportsController {
           customerReturns: 0,
         },
         customers: rows,
+        backdatedKhataSummary,
+        advanceSummary: await fetchCustomerAdvanceReport(from, to, customers),
+        onlineSummary: {
+          totalAmount: onlineTotalAmount,
+          count: onlinePayments.length,
+          customers: onlineCustomers,
+          transactions: onlineTransactions,
+        },
         trendData: fillDailyTrend(from, to, byDate),
         topCustomers: rows.slice(0, 5).map(c => ({ label: c.name.split(' ')[0], value: c.totalSales })),
         outstandingChart: rows.filter(c => c.outstanding > 0).map(c => ({ label: c.name.split(' ')[0], value: c.outstanding })),
@@ -720,20 +979,33 @@ export class ReportsController {
         // Actual current stock-on-hand = ALL lifetime cumulative movements
         const currentStock = money(p.movements.reduce((s, m) => s + m.quantity, 0));
 
+        // Opening stock before the selected date filter
+        const openingStock = isAllTime || !movementStart
+          ? 0
+          : money(p.movements.filter(m => m.date < movementStart!).reduce((s, m) => s + m.quantity, 0));
+
         // Period movements for this product within selected date filter
         const pMoves = periodMovementsByProduct[p.id] || [];
+        const periodReturns = money(
+          pMoves.filter(m => m.movementType === 'RETURN').reduce((s, m) => s + m.quantity, 0)
+        );
         const periodStockIn = money(
-          pMoves.filter(m => m.movementType === 'STOCK_IN').reduce((s, m) => s + m.quantity, 0)
+          pMoves.filter(m => m.quantity > 0 && m.movementType !== 'RETURN').reduce((s, m) => s + m.quantity, 0)
         );
         const periodSales = money(
           Math.abs(pMoves.filter(m => m.movementType === 'SALE').reduce((s, m) => s + m.quantity, 0))
         );
-        const periodReturns = money(
-          pMoves.filter(m => m.movementType === 'RETURN').reduce((s, m) => s + m.quantity, 0)
+        const periodStockOut = money(
+          Math.abs(pMoves.filter(m => m.quantity < 0).reduce((s, m) => s + m.quantity, 0))
         );
         const periodNetMovement = money(
           pMoves.reduce((s, m) => s + m.quantity, 0)
         );
+
+        // Remaining (closing) stock as of the end of the selected filter
+        const remainingStock = isAllTime
+          ? currentStock
+          : money(openingStock + periodNetMovement);
 
         // Period purchase cost calculation
         const periodStockInRows = pMoves.filter(m => m.movementType === 'STOCK_IN' && m.unitCost && m.unitCost > 0);
@@ -751,9 +1023,6 @@ export class ReportsController {
         const code = (p.code || '').toLowerCase();
         const isMilk = name.includes('milk') || code.includes('milk');
 
-        // Cost price for inventory valuation:
-        // For milk: use supplier milk avg cost if received in period, otherwise latest available or all-time
-        // For other items: use period weighted cost if available, else all-time weighted cost
         const costPrice = isMilk
           ? (supplierMilkAvgCost > 0 ? supplierMilkAvgCost : allWeightedCost)
           : (periodWeightedCost > 0 ? periodWeightedCost : allWeightedCost);
@@ -768,18 +1037,24 @@ export class ReportsController {
                 ? rate?.butterRate || 0
                 : name.includes('ghee')
                   ? rate?.gheeRate || 0
-                  : costPrice;
+                  : (p.sellPrice > 0 ? p.sellPrice : costPrice);
 
-        const stockStatus = currentStock <= 0 ? 'Out of Stock' : currentStock <= p.lowStockThreshold ? 'Low Stock' : 'In Stock';
+        const stockStatus = remainingStock <= 0 ? 'Out of Stock' : remainingStock <= p.lowStockThreshold ? 'Low Stock' : 'In Stock';
+        const periodSortedMoves = [...pMoves].sort((a, b) => b.date.getTime() - a.date.getTime());
         const sortedMoves = [...p.movements].sort((a, b) => b.date.getTime() - a.date.getTime());
-        const lastMove = sortedMoves[0];
+        const lastMove = periodSortedMoves[0] || sortedMoves[0];
 
         return {
           sku: p.code,
           name: p.name,
           category: p.category,
+          unit: p.unit,
           supplier: 'N/A',
-          stock: currentStock, // Actual current stock on hand
+          stock: remainingStock,
+          openingStock,
+          stockIn: periodStockIn,
+          stockOut: periodStockOut,
+          remainingStock,
           currentStock,
           periodStockIn,
           periodSales,
@@ -788,12 +1063,67 @@ export class ReportsController {
           periodPurchaseCost: periodWeightedCost,
           costPrice,
           salePrice,
-          inventoryValue: money(currentStock * costPrice),
-          retailValue: money(currentStock * salePrice),
+          inventoryValue: money(remainingStock * costPrice),
+          retailValue: money(remainingStock * salePrice),
           stockStatus,
           lastUpdated: lastMove?.date?.toISOString() || p.updatedAt.toISOString(),
         };
       });
+
+      // Build daily date-wise stock breakdown within selected filter
+      const dailyBreakdown: Array<{
+        date: string;
+        sku: string;
+        productName: string;
+        unit: string;
+        openingStock: number;
+        stockIn: number;
+        returns: number;
+        stockOut: number;
+        remainingStock: number;
+      }> = [];
+
+      for (const p of products) {
+        const pMoves = periodMovementsByProduct[p.id] || [];
+        if (pMoves.length === 0) continue;
+
+        let running = isAllTime || !movementStart
+          ? 0
+          : money(p.movements.filter(m => m.date < movementStart!).reduce((s, m) => s + m.quantity, 0));
+
+        const byDate = new Map<string, typeof pMoves>();
+        for (const m of pMoves) {
+          const dKey = toYMD(m.date);
+          const list = byDate.get(dKey) || [];
+          list.push(m);
+          byDate.set(dKey, list);
+        }
+
+        const sortedDates = Array.from(byDate.keys()).sort();
+        for (const dKey of sortedDates) {
+          const dayMoves = byDate.get(dKey)!;
+          const dayOpening = running;
+          const dayReturns = money(dayMoves.filter(m => m.movementType === 'RETURN').reduce((s, m) => s + m.quantity, 0));
+          const dayIn = money(dayMoves.filter(m => m.quantity > 0 && m.movementType !== 'RETURN').reduce((s, m) => s + m.quantity, 0));
+          const dayOut = money(Math.abs(dayMoves.filter(m => m.quantity < 0).reduce((s, m) => s + m.quantity, 0)));
+          const dayNet = money(dayMoves.reduce((s, m) => s + m.quantity, 0));
+          const dayRemaining = money(dayOpening + dayNet);
+          running = dayRemaining;
+
+          dailyBreakdown.push({
+            date: dKey,
+            sku: p.code,
+            productName: p.name,
+            unit: p.unit,
+            openingStock: dayOpening,
+            stockIn: dayIn,
+            returns: dayReturns,
+            stockOut: dayOut,
+            remainingStock: dayRemaining,
+          });
+        }
+      }
+      dailyBreakdown.sort((a, b) => b.date.localeCompare(a.date) || a.productName.localeCompare(b.productName));
 
       const categories = [...new Set(rows.map(r => r.category))];
       const supplierOptions = allSuppliers.map(s => ({ id: String(s.id), name: s.name, code: s.code }));
@@ -801,7 +1131,7 @@ export class ReportsController {
       const stockByCategory: Record<string, number> = {};
       rows.forEach(r => {
         valueByCategory[r.category] = money((valueByCategory[r.category] || 0) + r.inventoryValue);
-        stockByCategory[r.category] = money((stockByCategory[r.category] || 0) + r.currentStock);
+        stockByCategory[r.category] = money((stockByCategory[r.category] || 0) + r.remainingStock);
       });
 
       const supplierMilkReceipts = supplierCollections.map(sc => ({
@@ -831,8 +1161,11 @@ export class ReportsController {
           totalMilkCost: money(totalMilkCost),
           averageMilkRate: supplierMilkAvgCost,
           supplierReceiptCount: supplierCollections.length,
+          totalPeriodStockIn: money(rows.reduce((s, r) => s + r.stockIn, 0)),
+          totalPeriodStockOut: money(rows.reduce((s, r) => s + r.stockOut, 0)),
         },
         products: rows,
+        dailyBreakdown,
         categories,
         suppliers: supplierOptions.map(s => s.name),
         supplierOptions,
@@ -879,6 +1212,7 @@ export class ReportsController {
         f2InventoryMovements,
         allTimeSupplierPaymentsResult,
         supplierCollectionsUpToTo,
+        latestDailyRate,
       ] = await Promise.all([
         prisma.sale.findMany({
           where: {
@@ -913,7 +1247,7 @@ export class ReportsController {
           select: { id: true, amount: true, method: true, date: true, supplierId: true },
         }),
         prisma.inventoryProduct.findMany({
-          select: { id: true, code: true, name: true, category: true, unit: true },
+          select: { id: true, code: true, name: true, category: true, unit: true, sellPrice: true, isActive: true },
         }),
         // Limit to 2-year lookback: WACC converges quickly; older data adds no precision
         prisma.inventoryMovement.findMany({
@@ -965,6 +1299,7 @@ export class ReportsController {
           select: { date: true, quantity: true, rate: true },
           orderBy: { date: 'asc' },
         }),
+        prisma.dailyRate.findFirst({ orderBy: { id: 'desc' } }),
       ]);
 
       // Fetch all-time returns for the period's sales to correctly compute per-sale returned amounts.
@@ -1068,12 +1403,17 @@ export class ReportsController {
           (p) => p.code?.toLowerCase() === rawName || p.name?.toLowerCase() === rawName
         );
         if (matchedProd) {
-          const eligibleMoves = stockMovementsUpToTo.filter(
-            (m) => m.productId === matchedProd.id && m.date <= saleDate
-          );
-          if (eligibleMoves.length > 0) {
-            const sumCost = eligibleMoves.reduce((s, m) => s + (m.unitCost || 0), 0);
-            return money(sumCost / eligibleMoves.length);
+          const allProdMoves = stockMovementsUpToTo.filter((m) => m.productId === matchedProd.id);
+          const eligibleMoves = allProdMoves.filter((m) => m.date <= saleDate);
+          const movesToUse = eligibleMoves.length > 0 ? eligibleMoves : allProdMoves;
+          if (movesToUse.length > 0) {
+            const totalQty = movesToUse.reduce((s, m) => s + Math.max(0, m.quantity || 0), 0);
+            if (totalQty > 0) {
+              const weightedSum = movesToUse.reduce((s, m) => s + Math.max(0, m.quantity || 0) * (m.unitCost || 0), 0);
+              return money(weightedSum / totalQty);
+            }
+            const sumCost = movesToUse.reduce((s, m) => s + (m.unitCost || 0), 0);
+            return money(sumCost / movesToUse.length);
           }
         }
         return 0;
@@ -1131,6 +1471,16 @@ export class ReportsController {
       // Sales breakdown by type
       let cashSales = 0;
       let onlineSales = 0;
+      const onlineTransactions: Array<{
+        id: number;
+        customerName: string;
+        customerPhone: string;
+        amount: number;
+        method: string;
+        role: string;
+        recordedBy: string;
+        createdAt: string;
+      }> = [];
       let khataSales = 0;
       let splitSales = 0;
       let otherSales = 0;
@@ -1279,6 +1629,16 @@ export class ReportsController {
       // Final Net Sales = Gross Sales - Discounts - Returns
       const netSales = money(grossSales - totalDiscounts - totalReturnAmount);
 
+      // Ensure every active inventory product automatically has a P&L card/entry
+      for (const invProd of allProducts) {
+        if (!invProd.isActive) continue;
+        const pKey = invProd.name.trim().toLowerCase();
+        if (!pKey) continue;
+        const codeKey = (invProd.code || '').trim().toLowerCase();
+        if (codeKey && codeKey !== pKey && productAgg.has(codeKey)) continue;
+        ensureProductAgg(pKey, invProd.name.trim());
+      }
+
       // Final COGS and Product Profitability
       let totalCogs = 0;
       const productProfitabilityList: Array<{
@@ -1289,13 +1649,41 @@ export class ReportsController {
         cogs: number;
         grossProfit: number;
         margin: number;
+        unitCost: number;
+        sellPrice: number;
+        category: string;
+        unit: string;
       }> = [];
 
       for (const [, p] of productAgg) {
         p.grossProfit = money(p.revenue - p.cogs);
         p.margin = p.revenue > 0 ? parseFloat(((p.grossProfit / p.revenue) * 100).toFixed(2)) : 0;
         totalCogs = money(totalCogs + p.cogs);
-        productProfitabilityList.push(p);
+
+        const matchedProd = allProducts.find(
+          (ap) => ap.name.trim().toLowerCase() === p.product || (ap.code || '').trim().toLowerCase() === p.product
+        );
+        const unitCost = getUnitCostForProduct(p.product, end);
+        const rawLower = p.product;
+        const sellPrice = rawLower === 'milk'
+          ? (latestDailyRate?.milkRate || matchedProd?.sellPrice || 0)
+          : (rawLower === 'yogurt' || rawLower === 'yog')
+            ? (latestDailyRate?.yogurtRate || matchedProd?.sellPrice || 0)
+            : rawLower === 'lassi'
+              ? (latestDailyRate?.lassiRate || matchedProd?.sellPrice || 0)
+              : rawLower === 'butter'
+                ? (latestDailyRate?.butterRate || matchedProd?.sellPrice || 0)
+                : rawLower === 'ghee'
+                  ? (latestDailyRate?.gheeRate || matchedProd?.sellPrice || 0)
+                  : (matchedProd?.sellPrice || 0);
+
+        productProfitabilityList.push({
+          ...p,
+          unitCost,
+          sellPrice,
+          category: matchedProd?.category || 'Dairy',
+          unit: matchedProd?.unit || 'kg',
+        });
       }
 
       // Sort products by revenue descending
@@ -1429,13 +1817,40 @@ export class ReportsController {
           cashCollected = money(cashCollected + amt);
         } else if (pMethod === 'online') {
           onlineCollected = money(onlineCollected + amt);
+          onlineTransactions.push({
+            id: pmt.id,
+            customerName: (pmt.sale as any)?.customer?.name || 'Walk-in Customer',
+            customerPhone: (pmt.sale as any)?.customer?.phone || '',
+            amount: amt,
+            method: pmt.method || 'online',
+            role: (pmt.sale as any)?.createdBy?.role || 'USER',
+            recordedBy: (pmt.sale as any)?.createdBy?.name || 'Admin',
+            createdAt: pmt.createdAt.toISOString(),
+          });
         } else {
           otherCollected = money(otherCollected + amt);
         }
       }
 
-      // totalAmountCollected = walk-in cash/online + split upfront cash (no khata)
-      const totalAmountCollected = money(cashCollected + onlineCollected + otherCollected);
+      // Cash & online refunds paid out on returns (Khata returns are credit adjustments, not cash/online outflows)
+      let cashRefunds = 0;
+      let onlineRefunds = 0;
+      for (const ret of returns) {
+        const method = (ret.paymentMethod || 'cash').toLowerCase();
+        const amt = money(ret.refundAmount);
+        if (method === 'khata') continue;
+        if (method === 'online') {
+          onlineRefunds = money(onlineRefunds + amt);
+        } else {
+          cashRefunds = money(cashRefunds + amt);
+        }
+      }
+      const totalCashAndOnlineRefunds = money(cashRefunds + onlineRefunds);
+
+      // totalAmountCollected = net cash/online collected after cash/online refunds (no khata)
+      const netCashCollected = money(cashCollected - cashRefunds);
+      const netOnlineCollected = money(onlineCollected - onlineRefunds);
+      const totalAmountCollected = money(netCashCollected + netOnlineCollected + otherCollected);
       // Current unpaid balance on bills created in the selected period.
       const borrowedAmount = money(sales.reduce((sum, sale) => sum + Math.max(0, sale.remainingBalance), 0));
 
@@ -1479,6 +1894,39 @@ export class ReportsController {
         value: money(p.revenue - p.cost),
       }));
 
+      // ── 8b. PREVIOUS-DAY (BACKDATED) KHATA ENTRIES IN PERIOD ─────────────────
+      const backdatedKhataSummary = await fetchBackdatedKhataSummary(start, end);
+      const backdatedKhataAmount = backdatedKhataSummary.totalAmount;
+      const backdatedKhataQty = backdatedKhataSummary.totalQty;
+      const backdatedKhataList = backdatedKhataSummary.list;
+
+      // ── 8c. COMBINED ADVANCE PAYMENTS SUMMARY (CUSTOMER & SUPPLIER) ──────────
+      const periodAdvRows = await prisma.advanceTransaction.findMany({
+        where: { date: { gte: from, lte: toISOEnd } },
+        select: { partyType: true, transactionType: true, amount: true },
+      });
+      const allCustomerAdvRows = await prisma.advanceTransaction.findMany({
+        where: { partyType: 'customer' },
+        select: { transactionType: true, amount: true },
+      });
+      const customerAdvanceReceived = money(
+        periodAdvRows.filter((r) => r.partyType === 'customer' && r.transactionType === 'ADVANCE_IN').reduce((s, r) => s + r.amount, 0)
+      );
+      const customerAdvanceUsed = money(
+        periodAdvRows.filter((r) => r.partyType === 'customer' && r.transactionType === 'ADVANCE_USED').reduce((s, r) => s + r.amount, 0)
+      );
+      const supplierAdvanceGiven = money(
+        periodAdvRows.filter((r) => r.partyType === 'supplier' && r.transactionType === 'ADVANCE_OUT').reduce((s, r) => s + r.amount, 0)
+      );
+      const customerAdvanceRemaining = money(
+        Math.max(
+          0,
+          allCustomerAdvRows.filter((r) => r.transactionType === 'ADVANCE_IN').reduce((s, r) => s + r.amount, 0) -
+            allCustomerAdvRows.filter((r) => r.transactionType === 'ADVANCE_USED').reduce((s, r) => s + r.amount, 0)
+        )
+      );
+      const combinedAdvancePayments = money(customerAdvanceReceived + supplierAdvanceGiven);
+
       // ── 9. FINAL RECONCILED PAYLOAD ──────────────────────────────────────────
       return ApiResponse.success(res, 'P&L report fetched successfully.', {
         dateRange: { from, to },
@@ -1505,7 +1953,8 @@ export class ReportsController {
           netProfit,
           netProfitMargin,
           amountCollected: totalAmountCollected,
-          onlineAmount: onlineCollected || onlineSales,
+          onlineAmount: netOnlineCollected || money(onlineSales - onlineRefunds),
+          onlineTransactions,
           borrowedAmount,
           cashInHand: drawerCash.amount,
           cashInHandBasis: drawerCash.basis,
@@ -1519,6 +1968,14 @@ export class ReportsController {
           f2DayEndPending: f2Costs.allocations.some(batch => batch.date >= from && batch.date <= to && batch.provisional),
           numberOfSales: sales.length,
           numberOfReturns: totalReturnCount,
+          backdatedKhataAmount,
+          backdatedKhataQty,
+          backdatedKhataCount: backdatedKhataList.length,
+          customerAdvanceReceived,
+          customerAdvanceUsed,
+          customerAdvanceRemaining,
+          supplierAdvanceGiven,
+          combinedAdvancePayments,
         },
         salesBreakdown: {
           cashSales,
@@ -1529,8 +1986,13 @@ export class ReportsController {
           netSales,
         },
         collectionsBreakdown: {
-          cashCollected,
-          onlineCollected,
+          cashCollected: netCashCollected,
+          onlineCollected: netOnlineCollected,
+          grossCashCollected: cashCollected,
+          grossOnlineCollected: onlineCollected,
+          cashRefunds,
+          onlineRefunds,
+          totalRefunds: totalCashAndOnlineRefunds,
           khataReceived,
           otherCollected,
           totalAmountCollected,
@@ -1547,6 +2009,12 @@ export class ReportsController {
           totalReturnCount,
           totalCogsReversed,
           list: returnsBreakdown,
+        },
+        backdatedKhataSummary: {
+          totalAmount: backdatedKhataAmount,
+          totalQty: backdatedKhataQty,
+          count: backdatedKhataList.length,
+          list: backdatedKhataList,
         },
         discountsSummary: {
           totalDiscounts,
@@ -1703,14 +2171,26 @@ export class ReportsController {
         closingByCode[product.code] = money(Number(result._sum.quantity || 0));
       }));
 
-      // Pick average supplier rate in the selected date range
-      const rangeSupplierCost = await prisma.supplierCollection.aggregate({
+      // Pick weighted average supplier rate (by kg) in the selected date range
+      const rangeCollections = await prisma.supplierCollection.findMany({
         where: { quantity: { gt: 0 }, rate: { gt: 0 }, date: { gte: from, lte: to } },
-        _avg: { rate: true },
+        select: { quantity: true, rate: true },
       });
 
+      let rangeQty = 0;
+      let rangeWeightedSum = 0;
+      for (const c of rangeCollections) {
+        const qty = Number(c.quantity || 0);
+        const r = Number(c.rate || 0);
+        if (qty > 0 && r > 0) {
+          rangeQty += qty;
+          rangeWeightedSum += qty * r;
+        }
+      }
+      const rangeWeightedRate = rangeQty > 0 ? rangeWeightedSum / rangeQty : 0;
+
       const milkCostPerKg = money(
-        Number(rangeSupplierCost?._avg?.rate ?? 0) ||
+        rangeWeightedRate ||
         Number(supplierCost._avg.rate ?? 0) ||
         Number(rate?.milkRate || 0) * 0.65
       );
@@ -1751,13 +2231,13 @@ export class ReportsController {
       // 4. Remaining Butter Cost = remaining butter weight * butter cost per kg
       const remainingButterCost = money(butterClosing * butterCostPerKg);
 
-      // 5. Ghee Cost (use gheeClosing when no production recorded)
-      const effectiveGheeKg = totals.gheeProduced > 0 ? totals.gheeProduced : gheeClosing;
-      const gheeTotalCost = money((totals.butterConverted > 0 ? totals.butterConverted : effectiveGheeKg) * butterCostPerKg);
-      const gheeCostPerKg = effectiveGheeKg > 0 ? money(gheeTotalCost / effectiveGheeKg) : 0;
-      const gheeTotalSellValue = money(effectiveGheeKg * gheeRatePerKg);
+      // 5. Ghee Cost (only calculate conversion cost when butter is actually converted to ghee)
+      const hasGheeConversion = totals.butterConverted > 0 && totals.gheeProduced > 0;
+      const gheeTotalCost = hasGheeConversion ? money(totals.butterConverted * butterCostPerKg) : 0;
+      const gheeCostPerKg = hasGheeConversion ? money(gheeTotalCost / totals.gheeProduced) : 0;
+      const gheeTotalSellValue = totals.gheeProduced > 0 ? money(totals.gheeProduced * gheeRatePerKg) : 0;
       const gheeClosingSellValue = money(gheeClosing * gheeRatePerKg);
-      const gheeClosingCostValue = money(gheeClosing * gheeCostPerKg);
+      const gheeClosingCostValue = hasGheeConversion ? money(gheeClosing * gheeCostPerKg) : 0;
 
       const lassiRecovery = money(totals.lassiSold * lassiRatePerKg);
       const butterInventoryValue = money(butterClosing * butterRatePerKg);

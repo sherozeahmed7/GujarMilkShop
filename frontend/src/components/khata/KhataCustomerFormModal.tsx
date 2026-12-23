@@ -35,6 +35,11 @@ export const KhataCustomerFormModal: React.FC<KhataCustomerFormModalProps> = ({
       ? String(customer.customMilkRate)
       : ''
   );
+  const [customYogurtRate, setCustomYogurtRate] = useState(
+    customer?.customYogurtRate !== undefined && customer?.customYogurtRate !== null
+      ? String(customer.customYogurtRate)
+      : ''
+  );
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,6 +64,12 @@ export const KhataCustomerFormModal: React.FC<KhataCustomerFormModalProps> = ({
       return;
     }
 
+    const customYogurtRateNum = customYogurtRate.trim() === '' ? null : Number(customYogurtRate);
+    if (customYogurtRateNum !== null && (Number.isNaN(customYogurtRateNum) || customYogurtRateNum < 0)) {
+      setError('Custom yogurt rate must be a valid positive amount.');
+      return;
+    }
+
     setSaving(true);
     try {
       if (isEdit && customer) {
@@ -69,6 +80,7 @@ export const KhataCustomerFormModal: React.FC<KhataCustomerFormModalProps> = ({
           customerType,
           openingBalance: opening,
           customMilkRate: customRateNum,
+          customYogurtRate: customYogurtRateNum,
         });
       } else {
         const payload: CreateCustomerPayload = {
@@ -78,6 +90,7 @@ export const KhataCustomerFormModal: React.FC<KhataCustomerFormModalProps> = ({
           ...(address.trim() ? { address: address.trim() } : {}),
           ...(opening > 0 ? { openingBalance: opening } : {}),
           ...(customRateNum != null && customRateNum > 0 ? { customMilkRate: customRateNum } : {}),
+          ...(customYogurtRateNum != null && customYogurtRateNum > 0 ? { customYogurtRate: customYogurtRateNum } : {}),
         };
         await customerService.createCustomer(payload);
       }
@@ -222,6 +235,25 @@ export const KhataCustomerFormModal: React.FC<KhataCustomerFormModalProps> = ({
             />
             <p className="text-[11px] text-slate-400">
               Fixed rate for this customer. When selected in POS or Ledger, milk calculations will use this rate automatically.
+            </p>
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label className="text-xs font-bold text-slate-600 uppercase tracking-wider">
+              Custom Yogurt Rate (Rs / kg){' '}
+              <span className="text-slate-400 font-normal normal-case">(optional)</span>
+            </label>
+            <input
+              type="number"
+              min={0}
+              step="1"
+              value={customYogurtRate}
+              onChange={(e) => setCustomYogurtRate(e.target.value)}
+              placeholder="e.g. 250 (Leave empty to use shop standard rate)"
+              className="w-full px-4 py-2.5 bg-slate-50 border border-slate-200 rounded-xl text-sm font-medium text-slate-800 focus:ring-2 focus:ring-blue-500 outline-none"
+            />
+            <p className="text-[11px] text-slate-400">
+              Fixed yogurt rate for this customer. When selected in POS or Ledger, yogurt calculations will use this rate automatically.
             </p>
           </div>
         </form>

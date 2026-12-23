@@ -6,6 +6,7 @@ import { KhataCashCollectModal } from '../components/khata/KhataCashCollectModal
 import { KhataLedgerModal } from '../components/khata/KhataLedgerModal';
 import { KhataCustomerFormModal } from '../components/khata/KhataCustomerFormModal';
 import { KhataReceiptModal } from '../components/khata/KhataReceiptModal';
+import { AdvancePaymentModal } from '../components/khata/AdvancePaymentModal';
 import { KhataReceiptData } from '../utils/khataReceiptPrinter';
 import { posConfigService, POSConfigData } from '../services/posConfig.service';
 import { customerLedgerService } from '../services/customerLedgerService';
@@ -92,6 +93,13 @@ export const KhataLedger: React.FC = () => {
   const [totalCount, setTotalCount] = useState(0);
 
   const [collectCustomer, setCollectCustomer] = useState<ApiCustomer | null>(null);
+  const [advanceTarget, setAdvanceTarget] = useState<{
+    mode: 'customer' | 'supplier';
+    id: number | string;
+    name: string;
+    dues?: number;
+    currentAdvance?: number;
+  } | null>(null);
   const [ledgerCustomer, setLedgerCustomer] = useState<ApiCustomer | null>(null);
   const [formCustomer, setFormCustomer] = useState<ApiCustomer | null>(null);
   const [isFormOpen, setIsFormOpen] = useState(false);
@@ -99,7 +107,7 @@ export const KhataLedger: React.FC = () => {
   const [posConfig, setPosConfig] = useState<POSConfigData | null>(null);
 
   const [searchQuery, setSearchQuery] = useState('');
-  const [filterMode, setFilterMode] = useState<'All' | 'Paid' | 'Pending'>('All');
+  const [filterMode, setFilterMode] = useState<'All' | 'Paid' | 'Pending' | 'LastMonth' | 'ExcludingThisMonth'>('All');
   const [customerTypeFilter, setCustomerTypeFilter] =
     useState<CustomerTypeFilter>('All');
   const [customerStatusFilter, setCustomerStatusFilter] =
@@ -226,7 +234,15 @@ export const KhataLedger: React.FC = () => {
     setError(null);
     try {
       const duesStatus =
-        filterMode === 'Pending' ? 'pending' : filterMode === 'Paid' ? 'paid' : undefined;
+        filterMode === 'Pending'
+          ? 'pending'
+          : filterMode === 'Paid'
+            ? 'paid'
+            : filterMode === 'LastMonth'
+              ? 'last_month'
+              : filterMode === 'ExcludingThisMonth'
+                ? 'excluding_this_month'
+                : undefined;
 
       const ledgerType =
         customerTypeFilter === 'daily_ledger' ||
@@ -321,6 +337,21 @@ export const KhataLedger: React.FC = () => {
 
   const handleDelete = (c: ApiCustomer) => {
     setDeleteTarget(c);
+  };
+
+  const handleTogglePaymentReminder = async (c: ApiCustomer) => {
+    const next = !c.paymentReminder;
+    setCustomers((prev) =>
+      prev.map((item) => (item.id === c.id ? { ...item, paymentReminder: next } : item))
+    );
+    try {
+      await customerService.updatePaymentReminder(c.id, next);
+    } catch (err: any) {
+      setCustomers((prev) =>
+        prev.map((item) => (item.id === c.id ? { ...item, paymentReminder: !next } : item))
+      );
+      setError(err?.message || 'Failed to update payment warning');
+    }
   };
 
   const confirmDelete = async () => {
@@ -659,12 +690,22 @@ export const KhataLedger: React.FC = () => {
     }
   };
 
+  const lastMonthName = useMemo(() => {
+    const now = new Date();
+    const d = new Date(now.getFullYear(), now.getMonth() - 1, 1);
+    return d.toLocaleString('en-US', { month: 'short' });
+  }, []);
+
   const filterLabel =
     filterMode === 'All'
       ? 'Paid / Pending'
       : filterMode === 'Pending'
-        ? `Pending (${summary.pendingCount})`
-        : `Paid (${summary.paidCount})`;
+        ? `Dues Remaining (${summary.pendingCount})`
+        : filterMode === 'LastMonth'
+          ? `Last Month Dues (${lastMonthName})`
+          : filterMode === 'ExcludingThisMonth'
+            ? 'Excluding This Month'
+            : `Paid (${summary.paidCount})`;
 
   return (
     <div className="flex flex-col gap-5">
@@ -815,6 +856,39 @@ export const KhataLedger: React.FC = () => {
             <option value="az">Name A–Z</option>
             <option value="za">Name Z–A</option>
           </select>
+          <button
+            type="button"
+            onClick={() => setFilterMode((prev) => (prev === 'Pending' ? 'All' : 'Pending'))}
+            className={`px-3 py-2.5 rounded-xl text-xs font-semibold border shadow-sm transition-colors flex-shrink-0 ${
+              filterMode === 'Pending'
+                ? 'bg-rose-600 text-white border-rose-600'
+                : 'bg-white dark:bg-[#1e3124] text-slate-700 dark:text-[#e2f5e8] border-slate-200 dark:border-[#2d4a35] hover:bg-slate-50 dark:hover:bg-[#253b2c]'
+            }`}
+          >
+            Dues Remaining
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode((prev) => (prev === 'LastMonth' ? 'All' : 'LastMonth'))}
+            className={`px-3 py-2.5 rounded-xl text-xs font-semibold border shadow-sm transition-colors flex-shrink-0 ${
+              filterMode === 'LastMonth'
+                ? 'bg-amber-600 text-white border-amber-600'
+                : 'bg-white dark:bg-[#1e3124] text-slate-700 dark:text-[#e2f5e8] border-slate-200 dark:border-[#2d4a35] hover:bg-slate-50 dark:hover:bg-[#253b2c]'
+            }`}
+          >
+            Last Month Dues ({lastMonthName})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilterMode((prev) => (prev === 'ExcludingThisMonth' ? 'All' : 'ExcludingThisMonth'))}
+            className={`px-3 py-2.5 rounded-xl text-xs font-semibold border shadow-sm transition-colors flex-shrink-0 ${
+              filterMode === 'ExcludingThisMonth'
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-white dark:bg-[#1e3124] text-slate-700 dark:text-[#e2f5e8] border-slate-200 dark:border-[#2d4a35] hover:bg-slate-50 dark:hover:bg-[#253b2c]'
+            }`}
+          >
+            Excluding This Month
+          </button>
         </div>
 
         <div className="w-full overflow-x-auto">
@@ -897,9 +971,18 @@ export const KhataLedger: React.FC = () => {
                     );
 
                   const isInactive = c.status === 'inactive';
+                  const hasWarning = Boolean(c.paymentReminder);
 
                   return (
-                    <tr id={`customer-row-${c.id}`} key={c.id} className="hover:bg-slate-50/70 dark:hover:bg-[#1e3124] transition-colors group">
+                    <tr
+                      id={`customer-row-${c.id}`}
+                      key={c.id}
+                      className={`transition-colors group ${
+                        hasWarning
+                          ? 'bg-amber-200/80 dark:bg-amber-900/50 border-l-4 border-l-amber-600 hover:bg-amber-200 dark:hover:bg-amber-900/70'
+                          : 'hover:bg-slate-50/70 dark:hover:bg-[#1e3124]'
+                      }`}
+                    >
                       <td className="px-3 py-3 text-center text-sm font-medium text-slate-500 dark:text-[#64916e] tabular-nums">
                         {(customerPage - 1) * customerItemsPerPage + index + 1}
                       </td>
@@ -928,7 +1011,18 @@ export const KhataLedger: React.FC = () => {
                             )}
                             {c.customMilkRate != null && c.customMilkRate > 0 && (
                               <span className="px-1.5 py-0.2 rounded bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-400 font-bold border border-emerald-200 dark:border-emerald-800/50 text-[10px]">
-                                Rate: Rs. {c.customMilkRate}/kg
+                                Milk: Rs. {c.customMilkRate}/kg
+                              </span>
+                            )}
+                            {c.customYogurtRate != null && c.customYogurtRate > 0 && (
+                              <span className="px-1.5 py-0.2 rounded bg-violet-50 dark:bg-violet-950/40 text-violet-700 dark:text-violet-400 font-bold border border-violet-200 dark:border-violet-800/50 text-[10px]">
+                                Yogurt: Rs. {c.customYogurtRate}/kg
+                              </span>
+                            )}
+                            {hasWarning && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 font-bold border border-amber-300 dark:border-amber-700 text-[10px]">
+                                <AlertTriangle className="w-2.5 h-2.5" />
+                                Ask Money
                               </span>
                             )}
                           </div>
@@ -960,6 +1054,10 @@ export const KhataLedger: React.FC = () => {
                         {balance > 0 ? (
                           <span className="font-bold text-sm text-rose-600 dark:text-rose-400">
                             Rs. {Math.round(balance).toLocaleString()}
+                          </span>
+                        ) : (c.advanceBalance ?? 0) > 0 ? (
+                          <span className="inline-flex items-center gap-1 text-xs font-bold text-teal-700 dark:text-teal-400 bg-teal-50 dark:bg-teal-900/30 px-2 py-1 rounded-lg border border-teal-200 dark:border-teal-800/40">
+                            Advance: Rs. {Math.round(c.advanceBalance ?? 0).toLocaleString()}
                           </span>
                         ) : (
                           <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/30 px-2 py-1 rounded-lg border border-emerald-100 dark:border-emerald-800/40">
@@ -1002,6 +1100,16 @@ export const KhataLedger: React.FC = () => {
                                 {isInactive ? 'Mark as Active' : 'Mark as Inactive'}
                               </button>
 
+                              {/* Toggle Yellow Payment Warning */}
+                              <button
+                                type="button"
+                                onClick={() => { handleTogglePaymentReminder(c); setOpenActionMenu(null); }}
+                                className="w-full flex items-center gap-2.5 px-4 py-2 text-sm font-semibold text-amber-700 dark:text-amber-300 hover:bg-amber-50 dark:hover:bg-amber-950/40 transition-colors"
+                              >
+                                <AlertTriangle className="w-4 h-4 text-amber-500" />
+                                {hasWarning ? 'Clear Warning Line' : 'Mark Warning'}
+                              </button>
+
                               <div className="h-px bg-slate-100 dark:bg-[#2d4a35] my-1" />
 
                               {/* Cash Collect */}
@@ -1017,6 +1125,25 @@ export const KhataLedger: React.FC = () => {
                               >
                                 <DollarSign className="w-4 h-4" />
                                 Cash Collect
+                              </button>
+
+                              {/* Receive Advance */}
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAdvanceTarget({
+                                    mode: 'customer',
+                                    id: c.id,
+                                    name: c.name,
+                                    dues: balance,
+                                    currentAdvance: c.advanceBalance ?? 0,
+                                  });
+                                  setOpenActionMenu(null);
+                                }}
+                                className="w-full flex items-center gap-2.5 px-4 py-2.5 text-sm font-semibold text-teal-700 dark:text-teal-400 hover:bg-teal-50 dark:hover:bg-[#223927] transition-colors"
+                              >
+                                <DollarSign className="w-4 h-4" />
+                                Add Advance
                               </button>
 
                               {/* Ledger */}
@@ -1324,6 +1451,20 @@ export const KhataLedger: React.FC = () => {
                             </button>
                             <button
                               type="button"
+                              onClick={() =>
+                                setAdvanceTarget({
+                                  mode: 'supplier',
+                                  id: supplier.id,
+                                  name: supplier.name,
+                                })
+                              }
+                              className="px-2.5 py-1.5 rounded-lg text-xs font-bold text-teal-700 dark:text-teal-400 bg-teal-50 dark:bg-teal-900/30 border border-teal-200 dark:border-teal-800/50 hover:bg-teal-100 dark:hover:bg-teal-900/50 transition-colors"
+                              title="Give advance payment to supplier"
+                            >
+                              Advance
+                            </button>
+                            <button
+                              type="button"
                               onClick={() => handleToggleActiveSupplier(supplier)}
                               className={`p-1.5 rounded-lg transition-colors ${
                                 isInactive
@@ -1442,6 +1583,17 @@ export const KhataLedger: React.FC = () => {
         <KhataCustomerFormModal
           customer={formCustomer}
           onClose={() => setIsFormOpen(false)}
+          onSaved={refreshAfterAction}
+        />
+      )}
+      {advanceTarget && (
+        <AdvancePaymentModal
+          mode={advanceTarget.mode}
+          partyId={advanceTarget.id}
+          partyName={advanceTarget.name}
+          outstandingDues={advanceTarget.dues}
+          currentAdvance={advanceTarget.currentAdvance}
+          onClose={() => setAdvanceTarget(null)}
           onSaved={refreshAfterAction}
         />
       )}

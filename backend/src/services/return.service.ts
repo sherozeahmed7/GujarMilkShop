@@ -333,25 +333,63 @@ export class ReturnService {
       });
 
       // IMPORTANT: Do NOT reduce sale.totalAmount — the original sale must remain at its original amount
-      // for correct Gross Sales accounting. Only adjust remainingBalance for credit/khata sales
-      // that have an unpaid balance (so the customer owes less after a return refund).
-      if (sale) {
-        const isKhata = sale.saleType === 'ledger_daily' || sale.saleType === 'ledger_monthly';
-        if (isKhata && sale.remainingBalance > 0) {
-          // For credit sales: reduce the outstanding balance by the refund amount
-          const newRemaining = money(Math.max(0, sale.remainingBalance - refund));
-          const newPaid = money(sale.totalAmount - newRemaining);
-          const updatedSale = await tx.sale.update({
-            where: { id: sale.id },
-            data: {
-              paidAmount: newPaid,
-              remainingBalance: newRemaining,
-              status: saleStatus(sale.totalAmount, newPaid, newRemaining),
-            },
-          });
-          await SyncQueueService.enqueueUpdate(tx, 'Sale', updatedSale.id, updatedSale, 1);
+      // for correct Gross Sales accounting. Only adjust remainingBalance for credit/khata/split sales
+      // so the customer owes less after a return refund.
+      if (sale && refund > 0) {
+        const isCreditSale =
+          sale.saleType === 'ledger_daily' ||
+          sale.saleType === 'ledger_monthly' ||
+          sale.saleType === 'split';
+
+        if (isCreditSale) {
+          let remainingRefund = refund;
+
+          if (sale.remainingBalance > 0) {
+            const deduct = money(Math.min(sale.remainingBalance, remainingRefund));
+            const newRemaining = money(sale.remainingBalance - deduct);
+            remainingRefund = money(remainingRefund - deduct);
+
+            const updatedSale = await tx.sale.update({
+              where: { id: sale.id },
+              data: {
+                remainingBalance: newRemaining,
+                status: saleStatus(sale.totalAmount, sale.paidAmount, newRemaining),
+              },
+            });
+            await SyncQueueService.enqueueUpdate(tx, 'Sale', updatedSale.id, updatedSale, 1);
+          }
+
+          // If any refund credit remains (e.g. bill was already paid or partial),
+          // apply it to the customer's other open khata sales (oldest first).
+          if (remainingRefund > 0 && sale.customerId) {
+            const otherOpenSales = await tx.sale.findMany({
+              where: {
+                customerId: sale.customerId,
+                id: { not: sale.id },
+                status: { in: ['pending', 'partial'] },
+                remainingBalance: { gt: 0 },
+              },
+              orderBy: [{ createdAt: 'asc' }, { id: 'asc' }],
+            });
+
+            for (const other of otherOpenSales) {
+              if (remainingRefund <= 0) break;
+              const deduct = money(Math.min(other.remainingBalance, remainingRefund));
+              const newRemaining = money(other.remainingBalance - deduct);
+              remainingRefund = money(remainingRefund - deduct);
+
+              const updatedOther = await tx.sale.update({
+                where: { id: other.id },
+                data: {
+                  remainingBalance: newRemaining,
+                  status: saleStatus(other.totalAmount, other.paidAmount, newRemaining),
+                },
+              });
+              await SyncQueueService.enqueueUpdate(tx, 'Sale', updatedOther.id, updatedOther, 1);
+            }
+          }
         }
-        // For cash/online sales: the refund is a cash outflow, already tracked via Return record
+        // For cash/online walk-in sales: the refund is a cash outflow, already tracked via Return record
         // and reportCash.service.ts subtracts it from Cash in Hand. No mutation of sale.totalAmount needed.
       }
 

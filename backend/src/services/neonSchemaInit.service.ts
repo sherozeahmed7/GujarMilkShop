@@ -44,6 +44,9 @@ CREATE TABLE IF NOT EXISTS customers (
   address TEXT,
   customer_type VARCHAR NOT NULL DEFAULT 'retail',
   status VARCHAR NOT NULL DEFAULT 'active',
+  custom_milk_rate DECIMAL,
+  custom_yogurt_rate DECIMAL,
+  payment_reminder BOOLEAN NOT NULL DEFAULT false,
   created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
   UNIQUE(device_id, local_id)
@@ -430,9 +433,90 @@ export async function ensureNeonSchema(): Promise<void> {
         ALTER TABLE IF EXISTS sales ADD COLUMN IF NOT EXISTS discount_amount DECIMAL NOT NULL DEFAULT 0;
         ALTER TABLE IF EXISTS returns ALTER COLUMN customer DROP NOT NULL;
         ALTER TABLE IF EXISTS shifts DROP CONSTRAINT IF EXISTS shifts_device_id_shift_date_key;
+        ALTER TABLE IF EXISTS customers ADD COLUMN IF NOT EXISTS custom_milk_rate DECIMAL;
+        ALTER TABLE IF EXISTS customers ADD COLUMN IF NOT EXISTS custom_yogurt_rate DECIMAL;
+        ALTER TABLE IF EXISTS customers ADD COLUMN IF NOT EXISTS payment_reminder BOOLEAN NOT NULL DEFAULT false;
+        CREATE TABLE IF NOT EXISTS advance_transactions (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          local_id INT NOT NULL,
+          device_id VARCHAR NOT NULL,
+          party_type VARCHAR NOT NULL,
+          customer_uuid UUID,
+          supplier_uuid UUID,
+          transaction_type VARCHAR NOT NULL,
+          amount DECIMAL NOT NULL,
+          method VARCHAR NOT NULL DEFAULT 'cash',
+          date VARCHAR NOT NULL,
+          sale_uuid UUID,
+          shift_uuid UUID,
+          notes TEXT,
+          created_by_uuid UUID,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(device_id, local_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_adv_tx_party_cust ON advance_transactions(party_type, customer_uuid);
+        CREATE INDEX IF NOT EXISTS idx_adv_tx_party_sup ON advance_transactions(party_type, supplier_uuid);
+        CREATE INDEX IF NOT EXISTS idx_adv_tx_type_date ON advance_transactions(transaction_type, date);
         CREATE INDEX IF NOT EXISTS idx_expenses_type ON expenses(expense_type);
         CREATE INDEX IF NOT EXISTS idx_expenses_type_date ON expenses(expense_type, date);
         CREATE INDEX IF NOT EXISTS idx_sales_discount_amount ON sales(discount_amount);
+        CREATE TABLE IF NOT EXISTS expense_customers (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          local_id INT NOT NULL,
+          device_id VARCHAR NOT NULL DEFAULT 'web-portal',
+          name VARCHAR NOT NULL,
+          phone VARCHAR,
+          category VARCHAR NOT NULL DEFAULT 'Personal',
+          description TEXT,
+          status VARCHAR NOT NULL DEFAULT 'active',
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(device_id, local_id)
+        );
+        CREATE TABLE IF NOT EXISTS milk_product_transactions (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          local_id INT NOT NULL,
+          device_id VARCHAR NOT NULL DEFAULT 'web-portal',
+          date TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+          product VARCHAR NOT NULL,
+          transaction_type VARCHAR NOT NULL,
+          quantity DECIMAL NOT NULL,
+          price_per_unit DECIMAL,
+          total_amount DECIMAL,
+          notes TEXT,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(device_id, local_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_milk_tx_date ON milk_product_transactions(date);
+        CREATE TABLE IF NOT EXISTS notifications (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          local_id INT,
+          device_id VARCHAR NOT NULL DEFAULT 'web-portal',
+          category VARCHAR NOT NULL DEFAULT 'info',
+          title VARCHAR NOT NULL,
+          message TEXT NOT NULL,
+          is_read BOOLEAN NOT NULL DEFAULT false,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
+        CREATE TABLE IF NOT EXISTS held_carts (
+          id UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+          local_id INT NOT NULL,
+          device_id VARCHAR NOT NULL DEFAULT 'web-portal',
+          cart_data JSONB NOT NULL,
+          customer_name VARCHAR,
+          total_amount DECIMAL NOT NULL DEFAULT 0,
+          notes TEXT,
+          created_by VARCHAR,
+          created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+          UNIQUE(device_id, local_id)
+        );
+        CREATE TABLE IF NOT EXISTS cloud_settings (
+          key VARCHAR PRIMARY KEY,
+          value JSONB NOT NULL,
+          updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+        );
         INSERT INTO customers (id, local_id, device_id, name, customer_type, status)
         VALUES ('00000000-0000-4000-8000-000000000001', 0, 'SYSTEM', 'Walk-in Customer', 'walk_in', 'active')
         ON CONFLICT (id) DO NOTHING;

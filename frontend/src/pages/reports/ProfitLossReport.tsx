@@ -1,6 +1,7 @@
+import { getTotalProductSupplierPayments } from '../../components/inventory/ProductSupplierModals';
 import React, { useState, useEffect, useCallback, useRef } from 'react';
 import { DateFilterType } from '../../types';
-import { getProfitAndLossReport } from '../../services/reportsApi';
+import { getProfitAndLossReport, getCustomerReport } from '../../services/reportsApi';
 import { ReportLayout } from '../../components/reports/ReportLayout';
 import { ReportHeader } from '../../components/reports/ReportHeader';
 import { ReportFilters } from '../../components/reports/ReportFilters';
@@ -47,6 +48,14 @@ export const ProfitLossReport: React.FC = () => {
   });
 
   const [isLoading, setIsLoading] = useState(false);
+  const [onlineModalOpen, setOnlineModalOpen] = useState(false);
+  const [onlineTxns, setOnlineTxns] = useState<any[]>([]);
+  const [onlineLoading, setOnlineLoading] = useState(false);
+
+  const handleOpenOnlineModal = () => {
+    setOnlineTxns(data?.summary?.onlineTransactions || []);
+    setOnlineModalOpen(true);
+  };
   const [data, setData] = useState<any>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -230,6 +239,22 @@ export const ProfitLossReport: React.FC = () => {
                   </div>
                 </div>
 
+                {/* 14e. Added Product Supplier Payments (Cash Out) */}
+                <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-amber-200 dark:border-amber-900/40 p-4 flex flex-col justify-between">
+                  <div className="flex justify-between items-start mb-1.5">
+                    <span className="text-xs font-semibold text-amber-700 dark:text-amber-400">Added Product Supplier Out</span>
+                    <Wallet className="w-4 h-4 text-amber-500" />
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-amber-700 dark:text-amber-400">
+                      {fmt(getTotalProductSupplierPayments(data.range?.from, data.range?.to))}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#8ba895] mt-0.5">
+                      Cash paid to added product suppliers
+                    </div>
+                  </div>
+                </div>
+
                 {/* 3. Amount Collected */}
                 <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-slate-200 dark:border-[#2d4a35] p-4 flex flex-col justify-between">
                   <div className="flex justify-between items-start mb-1.5">
@@ -243,6 +268,11 @@ export const ProfitLossReport: React.FC = () => {
                     <div className="text-[11px] text-slate-400 dark:text-[#64916e] mt-0.5">
                       Cash &amp; Online (excl. Khata)
                     </div>
+                    {(data.collectionsBreakdown?.totalRefunds ?? 0) > 0 && (
+                      <div className="text-[11px] font-semibold text-rose-600 dark:text-rose-400 mt-0.5">
+                        Net of − {fmt(data.collectionsBreakdown.totalRefunds)} refunds
+                      </div>
+                    )}
                     {(data.collectionsBreakdown?.khataReceived ?? 0) > 0 && (
                       <div className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 mt-1 whitespace-nowrap truncate" title={`+ ${fmt(data.collectionsBreakdown.khataReceived)} Khata recovered`}>
                         + {fmt(data.collectionsBreakdown.khataReceived)} Khata recovered
@@ -252,7 +282,11 @@ export const ProfitLossReport: React.FC = () => {
                 </div>
 
                 {/* 4. Online Amount */}
-                <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-cyan-200 dark:border-cyan-900/40 p-4 flex flex-col justify-between">
+                <div
+                  onClick={handleOpenOnlineModal}
+                  className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-cyan-200 dark:border-cyan-900/40 p-4 flex flex-col justify-between cursor-pointer transition-transform hover:scale-[1.01]"
+                  title="Click to view online payment details"
+                >
                   <div className="flex justify-between items-start mb-1.5">
                     <span className="text-xs font-semibold text-cyan-700 dark:text-cyan-400">Online Amount</span>
                     <CreditCard className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
@@ -464,6 +498,57 @@ export const ProfitLossReport: React.FC = () => {
                   </div>
                 </div>
 
+                {/* 14b. Previous-Day Khata Entries */}
+                <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-teal-200 dark:border-teal-900/40 p-4 flex flex-col justify-between">
+                  <div className="flex justify-between items-start mb-1.5">
+                    <span className="text-xs font-semibold text-teal-700 dark:text-teal-400">Previous-Day Khata Milk</span>
+                    <ReceiptText className="w-4 h-4 text-teal-500" />
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-teal-700 dark:text-teal-400">
+                      {fmt(data.summary.backdatedKhataAmount ?? 0)}
+                    </div>
+                    <div className="text-[11px] text-slate-400 dark:text-[#64916e] mt-0.5">
+                      {data.summary.backdatedKhataCount ?? 0} {(data.summary.backdatedKhataCount ?? 0) === 1 ? 'entry' : 'entries'} · {fmtQty(data.summary.backdatedKhataQty ?? 0)} kg
+                    </div>
+                  </div>
+                </div>
+
+                {/* 14c. Combined Advance Payments (Customer & Supplier) */}
+                <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-indigo-200 dark:border-indigo-900/40 p-4 flex flex-col justify-between">
+                  <div className="flex justify-between items-start mb-1.5">
+                    <span className="text-xs font-semibold text-indigo-700 dark:text-indigo-400">Advance Payments</span>
+                    <Wallet className="w-4 h-4 text-indigo-500" />
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-indigo-700 dark:text-indigo-400">
+                      {fmt(data.summary.combinedAdvancePayments ?? 0)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#8ba895] mt-0.5">
+                      Cust In: {fmt(data.summary.customerAdvanceReceived ?? 0)} · Sup Out: {fmt(data.summary.supplierAdvanceGiven ?? 0)}
+                    </div>
+                    <div className="text-[11px] font-semibold text-teal-600 dark:text-teal-400 mt-0.5">
+                      Cust Remaining Adv: {fmt(data.summary.customerAdvanceRemaining ?? 0)}
+                    </div>
+                  </div>
+                </div>
+
+                {/* 14d. Advance Payment Milk Out */}
+                <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-teal-200 dark:border-teal-900/40 p-4 flex flex-col justify-between">
+                  <div className="flex justify-between items-start mb-1.5">
+                    <span className="text-xs font-semibold text-teal-700 dark:text-teal-400">Advance Payment Milk Out</span>
+                    <Wallet className="w-4 h-4 text-teal-500" />
+                  </div>
+                  <div>
+                    <div className="text-lg font-extrabold text-teal-700 dark:text-teal-400">
+                      {fmt(data.summary.customerAdvanceUsed ?? 0)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 dark:text-[#8ba895] mt-0.5">
+                      Milk cost cut from customer advance
+                    </div>
+                  </div>
+                </div>
+
                 {/* 15. Product Cost (COGS) */}
                 <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-xs border border-slate-200 dark:border-[#2d4a35] p-4 flex flex-col justify-between">
                   <div className="flex justify-between items-start mb-1.5">
@@ -658,6 +743,66 @@ export const ProfitLossReport: React.FC = () => {
                 </details>
               </div>
 
+              <div className="px-5 pb-4">
+                {data.productProfitability && data.productProfitability.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 mb-4">
+                    {data.productProfitability.map((p: any) => (
+                      <div
+                        key={`card-${p.product}`}
+                        className="rounded-xl border border-slate-200 dark:border-[#2d4a35] bg-slate-50/70 dark:bg-[#142119] p-3.5 flex flex-col justify-between"
+                      >
+                        <div className="flex items-start justify-between gap-2 mb-2">
+                          <div>
+                            <h4 className="font-bold text-sm text-slate-800 dark:text-[#e2f5e8]">{p.displayName}</h4>
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-[#64916e]">
+                              {p.category || 'Dairy'} · {p.unit || 'kg'}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${p.grossProfit >= 0
+                              ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                              }`}
+                          >
+                            {Number(p.margin || 0).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-xs mb-2 pb-2 border-b border-slate-200/70 dark:border-[#2d4a35]">
+                          <div>
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Cost Price</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.unitCost ?? 0)}</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Sell Price</span>
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">{fmt(p.sellPrice ?? 0)}</span>
+                          </div>
+                        </div>
+                        <div className="space-y-1 text-xs">
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Sold:</span>
+                            <span className="font-mono font-semibold text-slate-700 dark:text-[#e2f5e8]">{fmtQty(p.quantitySold)} {p.unit || 'kg'}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Revenue:</span>
+                            <span className="font-semibold text-slate-800 dark:text-[#e2f5e8]">{fmt(p.revenue)}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">COGS:</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.cogs)}</span>
+                          </div>
+                          <div className="flex justify-between pt-1 border-t border-slate-200/70 dark:border-[#2d4a35]">
+                            <span className="font-bold text-slate-700 dark:text-[#e2f5e8]">Gross Profit:</span>
+                            <span className={`font-extrabold ${p.grossProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                              {fmt(p.grossProfit)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <div className="overflow-x-auto">
                 <table className="w-full text-sm text-left">
                   <thead className="bg-slate-50 dark:bg-[#142119] text-slate-500 dark:text-[#8ba895] uppercase tracking-wider text-[10px]">
@@ -677,6 +822,9 @@ export const ProfitLossReport: React.FC = () => {
                           <tr className="hover:bg-slate-50/50 dark:hover:bg-[#1e3424] transition-colors">
                             <td className="px-5 py-3.5 font-bold text-slate-800 dark:text-[#e2f5e8]">
                               {p.displayName}
+                              <span className="block text-[11px] font-normal text-slate-500 dark:text-[#8ba895] mt-0.5">
+                                Cost: {fmt(p.unitCost ?? 0)} · Sell: {fmt(p.sellPrice ?? 0)}
+                              </span>
                               {p.calculationLines?.some((line: any) => line.provisional) && <span className="block mt-1 text-[10px] font-medium text-sky-600">Day end pending</span>}
                             </td>
                             <td className="px-5 py-3.5 text-right font-mono text-slate-600 dark:text-[#a7c4ae]">
@@ -805,7 +953,67 @@ export const ProfitLossReport: React.FC = () => {
                   </div>
                 </div>
 
-                <div className="overflow-x-auto">
+                <div className="px-5 pb-4">
+                {data.productProfitability && data.productProfitability.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 mb-4">
+                    {data.productProfitability.map((p: any) => (
+                      <div
+                        key={`card-${p.product}`}
+                        className="rounded-xl border border-slate-200 dark:border-[#2d4a35] bg-slate-50/70 dark:bg-[#142119] p-3.5 flex flex-col justify-between"
+                      >
+                        <div className="flex items-start justify-between gap-2 mb-2">
+                          <div>
+                            <h4 className="font-bold text-sm text-slate-800 dark:text-[#e2f5e8]">{p.displayName}</h4>
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-[#64916e]">
+                              {p.category || 'Dairy'} · {p.unit || 'kg'}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${p.grossProfit >= 0
+                              ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                              }`}
+                          >
+                            {Number(p.margin || 0).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-xs mb-2 pb-2 border-b border-slate-200/70 dark:border-[#2d4a35]">
+                          <div>
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Cost Price</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.unitCost ?? 0)}</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Sell Price</span>
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">{fmt(p.sellPrice ?? 0)}</span>
+                          </div>
+                        </div>
+                        <div className="space-y-1 text-xs">
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Sold:</span>
+                            <span className="font-mono font-semibold text-slate-700 dark:text-[#e2f5e8]">{fmtQty(p.quantitySold)} {p.unit || 'kg'}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Revenue:</span>
+                            <span className="font-semibold text-slate-800 dark:text-[#e2f5e8]">{fmt(p.revenue)}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">COGS:</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.cogs)}</span>
+                          </div>
+                          <div className="flex justify-between pt-1 border-t border-slate-200/70 dark:border-[#2d4a35]">
+                            <span className="font-bold text-slate-700 dark:text-[#e2f5e8]">Gross Profit:</span>
+                            <span className={`font-extrabold ${p.grossProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                              {fmt(p.grossProfit)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="overflow-x-auto">
                   <table className="w-full text-sm text-left">
                     <thead className="bg-slate-50 dark:bg-[#142119] text-slate-500 dark:text-[#8ba895] uppercase tracking-wider text-[10px]">
                       <tr>
@@ -873,6 +1081,20 @@ export const ProfitLossReport: React.FC = () => {
                   {data.salesBreakdown.otherSales > 0 && (
                     <BreakdownRow label="Other Sales" value={fmt(data.salesBreakdown.otherSales)} />
                   )}
+                  {(data.discountsSummary?.khataDiscounts ?? 0) > 0 && (
+                    <BreakdownRow
+                      label="Less: Khata Write-offs"
+                      value={`− ${fmt(data.discountsSummary.khataDiscounts)}`}
+                      valueClass="text-amber-600 dark:text-amber-400"
+                    />
+                  )}
+                  {(data.summary.returns ?? 0) > 0 && (
+                    <BreakdownRow
+                      label="Less: Returns / Refunds"
+                      value={`− ${fmt(data.summary.returns)}`}
+                      valueClass="text-rose-600 dark:text-rose-400"
+                    />
+                  )}
                   <div className="pt-2 border-t border-slate-200 dark:border-[#2d4a35]">
                     <BreakdownRow
                       label="Total Net Sales"
@@ -894,18 +1116,25 @@ export const ProfitLossReport: React.FC = () => {
                 <div className="space-y-3">
                   <BreakdownRow
                     label="Cash Collected (Walk-in &amp; Split)"
-                    value={fmt(data.collectionsBreakdown.cashCollected)}
+                    value={fmt(data.collectionsBreakdown.grossCashCollected ?? data.collectionsBreakdown.cashCollected)}
                     valueClass="text-blue-600 dark:text-blue-400"
                   />
                   <BreakdownRow
                     label="Online Collected (Walk-in &amp; Split)"
-                    value={fmt(data.collectionsBreakdown.onlineCollected)}
+                    value={fmt(data.collectionsBreakdown.grossOnlineCollected ?? data.collectionsBreakdown.onlineCollected)}
                     valueClass="text-blue-600 dark:text-blue-400"
                   />
                   {data.collectionsBreakdown.otherCollected > 0 && (
                     <BreakdownRow
                       label="Other Collections"
                       value={fmt(data.collectionsBreakdown.otherCollected)}
+                    />
+                  )}
+                  {(data.collectionsBreakdown?.totalRefunds ?? 0) > 0 && (
+                    <BreakdownRow
+                      label="Less: Cash &amp; Online Refunds"
+                      value={`− ${fmt(data.collectionsBreakdown.totalRefunds)}`}
+                      valueClass="text-rose-600 dark:text-rose-400"
                     />
                   )}
                   <div className="pt-2 border-t border-slate-200 dark:border-[#2d4a35]">
@@ -1104,6 +1333,129 @@ export const ProfitLossReport: React.FC = () => {
               </div>
             </section>
 
+            {/* ── 6b. PREVIOUS-DAY KHATA ENTRIES BOX ── */}
+            <section className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-sm border border-teal-200 dark:border-[#2d4a35] overflow-hidden">
+              <div className="p-5 border-b border-slate-100 dark:border-[#2d4a35] flex justify-between items-center flex-wrap gap-2">
+                <div>
+                  <h3 className="font-bold text-slate-800 dark:text-[#e2f5e8]">
+                    Previous-Day Khata Entries (Missed Milk / Yogurt)
+                  </h3>
+                  <p className="text-xs text-slate-400 dark:text-[#64916e] mt-0.5">
+                    Backdated khata entries added for earlier dates — filtered by the selected period (Daily / Weekly / Monthly)
+                  </p>
+                </div>
+                <div className="flex items-center gap-4 text-right">
+                  <div>
+                    <span className="text-xs text-slate-400 dark:text-[#64916e] block">Total Qty:</span>
+                    <span className="text-sm font-bold text-slate-700 dark:text-[#e2f5e8]">
+                      {fmtQty(data.backdatedKhataSummary?.totalQty ?? 0)} kg
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-xs text-slate-400 dark:text-[#64916e] block">Total Amount:</span>
+                    <span className="text-base font-extrabold text-teal-600 dark:text-teal-400">
+                      {fmt(data.backdatedKhataSummary?.totalAmount ?? 0)}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              <div className="px-5 pb-4">
+                {data.productProfitability && data.productProfitability.length > 0 && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-3 mb-4">
+                    {data.productProfitability.map((p: any) => (
+                      <div
+                        key={`card-${p.product}`}
+                        className="rounded-xl border border-slate-200 dark:border-[#2d4a35] bg-slate-50/70 dark:bg-[#142119] p-3.5 flex flex-col justify-between"
+                      >
+                        <div className="flex items-start justify-between gap-2 mb-2">
+                          <div>
+                            <h4 className="font-bold text-sm text-slate-800 dark:text-[#e2f5e8]">{p.displayName}</h4>
+                            <span className="text-[10px] font-semibold uppercase tracking-wider text-slate-400 dark:text-[#64916e]">
+                              {p.category || 'Dairy'} · {p.unit || 'kg'}
+                            </span>
+                          </div>
+                          <span
+                            className={`px-2 py-0.5 rounded text-[10px] font-bold ${p.grossProfit >= 0
+                              ? 'bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                              : 'bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300'
+                              }`}
+                          >
+                            {Number(p.margin || 0).toFixed(1)}%
+                          </span>
+                        </div>
+                        <div className="grid grid-cols-2 gap-1.5 text-xs mb-2 pb-2 border-b border-slate-200/70 dark:border-[#2d4a35]">
+                          <div>
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Cost Price</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.unitCost ?? 0)}</span>
+                          </div>
+                          <div className="text-right">
+                            <span className="text-[10px] text-slate-400 dark:text-[#64916e] block">Sell Price</span>
+                            <span className="font-semibold text-blue-600 dark:text-blue-400">{fmt(p.sellPrice ?? 0)}</span>
+                          </div>
+                        </div>
+                        <div className="space-y-1 text-xs">
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Sold:</span>
+                            <span className="font-mono font-semibold text-slate-700 dark:text-[#e2f5e8]">{fmtQty(p.quantitySold)} {p.unit || 'kg'}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">Revenue:</span>
+                            <span className="font-semibold text-slate-800 dark:text-[#e2f5e8]">{fmt(p.revenue)}</span>
+                          </div>
+                          <div className="flex justify-between">
+                            <span className="text-slate-500 dark:text-[#8ba895]">COGS:</span>
+                            <span className="font-semibold text-amber-700 dark:text-amber-400">{fmt(p.cogs)}</span>
+                          </div>
+                          <div className="flex justify-between pt-1 border-t border-slate-200/70 dark:border-[#2d4a35]">
+                            <span className="font-bold text-slate-700 dark:text-[#e2f5e8]">Gross Profit:</span>
+                            <span className={`font-extrabold ${p.grossProfit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                              {fmt(p.grossProfit)}
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="overflow-x-auto">
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 dark:bg-[#142119] text-slate-500 dark:text-[#8ba895] uppercase tracking-wider text-[10px]">
+                    <tr>
+                      <th className="px-5 py-3 font-bold">Entry Date</th>
+                      <th className="px-5 py-3 font-bold">Added On</th>
+                      <th className="px-5 py-3 font-bold">Customer</th>
+                      <th className="px-5 py-3 font-bold">Items</th>
+                      <th className="px-5 py-3 text-right font-bold">Qty (kg)</th>
+                      <th className="px-5 py-3 text-right font-bold">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#2d4a35]">
+                    {data.backdatedKhataSummary?.list && data.backdatedKhataSummary.list.length > 0 ? (
+                      data.backdatedKhataSummary.list.map((entry: any) => (
+                        <tr key={entry.id} className="hover:bg-slate-50/50 dark:hover:bg-[#1e3424] transition-colors">
+                          <td className="px-5 py-3 font-semibold text-slate-800 dark:text-[#e2f5e8]">{entry.entryDate}</td>
+                          <td className="px-5 py-3 text-xs text-slate-500 dark:text-[#8ba895]">{entry.addedAt}</td>
+                          <td className="px-5 py-3 font-semibold text-slate-700 dark:text-[#e2f5e8]">{entry.customerName}</td>
+                          <td className="px-5 py-3 text-xs text-slate-600 dark:text-[#a7c4ae] capitalize">{entry.itemsSummary}</td>
+                          <td className="px-5 py-3 text-right font-mono text-slate-700 dark:text-[#a7c4ae]">{fmtQty(entry.quantity)}</td>
+                          <td className="px-5 py-3 text-right font-bold text-teal-600 dark:text-teal-400">{fmt(entry.totalAmount)}</td>
+                        </tr>
+                      ))
+                    ) : (
+                      <tr>
+                        <td colSpan={6} className="px-5 py-6 text-center text-slate-400 text-sm">
+                          No previous-day khata entries recorded in this period.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
             {/* ── 7. FINANCIAL RECONCILIATION & AUDIT VALIDATION ── */}
             <section className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-sm border border-slate-200 dark:border-[#2d4a35] p-5">
               <div className="flex items-center gap-2 mb-2">
@@ -1164,7 +1516,83 @@ export const ProfitLossReport: React.FC = () => {
         )}
 
         {!isLoading && !error && !data && <EmptyState onRefresh={loadReport} />}
-      </ReportLayout>
+        {onlineModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 backdrop-blur-sm p-4">
+          <div className="bg-white dark:bg-[#1a2e1f] rounded-2xl shadow-xl border border-slate-200 dark:border-[#2d4a35] w-full max-w-3xl max-h-[85vh] flex flex-col overflow-hidden">
+            <div className="px-6 py-4 border-b border-slate-200 dark:border-[#2d4a35] flex items-center justify-between bg-slate-50 dark:bg-[#142119]">
+              <div>
+                <h3 className="font-bold text-slate-800 dark:text-[#e2f5e8] text-lg">
+                  Online Payments Received (EasyPaisa / Raast / Bank)
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-[#8ba895]">
+                  Period: {filter.label} · {onlineTxns.length} payments
+                </p>
+              </div>
+              <button
+                onClick={() => setOnlineModalOpen(false)}
+                className="p-2 rounded-lg text-slate-500 hover:bg-slate-200 dark:hover:bg-[#243c2a]"
+              >
+                <XCircle className="w-5 h-5" />
+              </button>
+            </div>
+            <div className="p-6 overflow-y-auto">
+              {onlineLoading ? (
+                <div className="py-10 text-center text-sm text-slate-400 dark:text-[#64916e]">
+                  Loading online payments...
+                </div>
+              ) : onlineTxns.length === 0 ? (
+                <div className="py-10 text-center text-sm text-slate-400 dark:text-[#64916e]">
+                  No online payments recorded for this period.
+                </div>
+              ) : (
+                <table className="w-full text-sm text-left">
+                  <thead className="bg-slate-50 dark:bg-[#142119] text-slate-600 dark:text-[#8ba895] text-xs uppercase font-bold">
+                    <tr>
+                      <th className="px-4 py-3">Customer</th>
+                      <th className="px-4 py-3">Date &amp; Time</th>
+                      <th className="px-4 py-3">Role</th>
+                      <th className="px-4 py-3">Payment</th>
+                      <th className="px-4 py-3 text-right">Amount</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-[#2d4a35]">
+                    {onlineTxns.map((t: any) => (
+                      <tr key={t.id} className="hover:bg-slate-50 dark:hover:bg-[#243c2a]/50">
+                        <td className="px-4 py-3">
+                          <div className="font-semibold text-slate-800 dark:text-[#e2f5e8]">{t.customerName}</div>
+                          {t.customerPhone && (
+                            <div className="text-xs text-slate-400 dark:text-[#64916e]">{t.customerPhone}</div>
+                          )}
+                        </td>
+                        <td className="px-4 py-3 text-slate-500 dark:text-[#8ba895]">
+                          {t.createdAt ? new Date(t.createdAt).toLocaleString() : '—'}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="px-2 py-0.5 rounded bg-slate-100 dark:bg-[#142119] text-[10px] font-bold uppercase text-slate-700 dark:text-[#8ba895]">
+                            {t.role || 'USER'}
+                          </span>
+                          {t.recordedBy && (
+                            <span className="ml-1.5 text-xs text-slate-500 dark:text-[#8ba895]">{t.recordedBy}</span>
+                          )}
+                        </td>
+                        <td className="px-4 py-3">
+                          <span className="px-2 py-0.5 rounded bg-cyan-50 dark:bg-cyan-900/30 text-cyan-700 dark:text-cyan-300 text-xs font-semibold uppercase">
+                            {t.method || 'online'}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3 text-right font-bold text-cyan-600 dark:text-cyan-400">
+                          {fmt(t.amount)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </ReportLayout>
     </ReportErrorBoundary>
   );
 };

@@ -19,6 +19,7 @@ router.get('/', requireCloudScreen('Customers'), async (req: CloudAuthRequest, r
     let query = `
       SELECT 
         c.id, c.local_id, c.device_id, c.name, c.phone, c.address, c.customer_type, c.status,
+        c.custom_milk_rate, c.custom_yogurt_rate, c.payment_reminder,
         c.created_at, c.updated_at,
         COALESCE(SUM(s.total_amount), 0)::float AS total_amount,
         COALESCE(SUM(s.paid_amount), 0)::float AS paid_amount,
@@ -47,7 +48,7 @@ router.get('/', requireCloudScreen('Customers'), async (req: CloudAuthRequest, r
       params.push(`%${search.toLowerCase()}%`);
     }
 
-    query += ' GROUP BY c.id, c.local_id, c.device_id, c.name, c.phone, c.address, c.customer_type, c.status, c.created_at, c.updated_at';
+    query += ' GROUP BY c.id, c.local_id, c.device_id, c.name, c.phone, c.address, c.customer_type, c.status, c.custom_milk_rate, c.custom_yogurt_rate, c.payment_reminder, c.created_at, c.updated_at';
 
     if (dues) {
       query += ' HAVING COALESCE(SUM(s.remaining_balance), 0) > 0';
@@ -55,25 +56,50 @@ router.get('/', requireCloudScreen('Customers'), async (req: CloudAuthRequest, r
 
     query += ' ORDER BY c.name ASC';
 
-    const result = await queryWithRetry(query, params);
-    const rows = result.rows.map((r: any) => ({
-      id: r.local_id || r.id,
-      name: r.name,
-      phone: r.phone || null,
-      address: r.address || null,
-      customerType: r.customer_type,
-      status: r.status || 'active',
-      createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
-      updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
-      currentDue: Number(r.remaining_balance || 0),
-      previousDue: 0,
-      totalAmount: Number(r.total_amount || 0),
-      paidAmount: Number(r.paid_amount || 0),
-      remainingBalance: Number(r.remaining_balance || 0),
-      totalDue: Number(r.remaining_balance || 0),
-      lastSaleDate: r.last_sale_date ? new Date(r.last_sale_date).toISOString() : null,
-      customMilkRate: null,
-    }));
+    const [result, advResult] = await Promise.all([
+      queryWithRetry(query, params),
+      queryWithRetry(`
+        SELECT customer_uuid, transaction_type, COALESCE(SUM(amount), 0)::float AS total
+        FROM advance_transactions
+        WHERE party_type = 'customer' AND customer_uuid IS NOT NULL
+        GROUP BY customer_uuid, transaction_type
+      `).catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    const advInMap = new Map<string, number>();
+    const advUsedMap = new Map<string, number>();
+    for (const a of advResult.rows) {
+      if (a.transaction_type === 'ADVANCE_IN') advInMap.set(a.customer_uuid, Number(a.total || 0));
+      if (a.transaction_type === 'ADVANCE_USED') advUsedMap.set(a.customer_uuid, Number(a.total || 0));
+    }
+
+    const rows = result.rows.map((r: any) => {
+      const advIn = advInMap.get(r.id) || 0;
+      const advUsed = advUsedMap.get(r.id) || 0;
+      return {
+        id: r.local_id || r.id,
+        name: r.name,
+        phone: r.phone || null,
+        address: r.address || null,
+        customerType: r.customer_type,
+        status: r.status || 'active',
+        createdAt: r.created_at ? new Date(r.created_at).toISOString() : '',
+        updatedAt: r.updated_at ? new Date(r.updated_at).toISOString() : '',
+        currentDue: Number(r.remaining_balance || 0),
+        previousDue: 0,
+        totalAmount: Number(r.total_amount || 0),
+        paidAmount: Number(r.paid_amount || 0),
+        remainingBalance: Number(r.remaining_balance || 0),
+        totalDue: Number(r.remaining_balance || 0),
+        lastSaleDate: r.last_sale_date ? new Date(r.last_sale_date).toISOString() : null,
+        customMilkRate: r.custom_milk_rate != null ? Number(r.custom_milk_rate) : null,
+        customYogurtRate: r.custom_yogurt_rate != null ? Number(r.custom_yogurt_rate) : null,
+        paymentReminder: Boolean(r.payment_reminder),
+        advanceReceived: advIn,
+        advanceUsed: advUsed,
+        advanceBalance: Math.max(0, Math.round((advIn - advUsed) * 100) / 100),
+      };
+    });
 
     return res.status(200).json({
       status: 'success',
@@ -185,21 +211,23 @@ router.get('/collected-breakdown', requireCloudScreen('Customers'), async (req: 
 // POST /api/customers - Create new customer in Neon
 router.post('/', requireCloudScreen('Customers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
   try {
-    const { name, phone, address, customerType } = req.body;
+    const { name, phone, address, customerType, customMilkRate, customYogurtRate } = req.body;
     if (!name || !name.trim()) {
       return ApiResponse.error(res, 'Customer name is required', 400);
     }
     const type = customerType === 'monthly_ledger' ? 'monthly_ledger' : 'daily_ledger';
     const cloudUuid = crypto.randomUUID();
+    const milkRateVal = customMilkRate != null && Number(customMilkRate) > 0 ? Number(customMilkRate) : null;
+    const yogurtRateVal = customYogurtRate != null && Number(customYogurtRate) > 0 ? Number(customYogurtRate) : null;
 
     const maxIdRes = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM customers');
     const nextLocalId = maxIdRes.rows[0]?.next_id || 1;
 
     const insertRes = await queryWithRetry(`
-      INSERT INTO customers (id, local_id, device_id, name, phone, address, customer_type, status, created_at, updated_at)
-      VALUES ($1, $2, 'web-portal', $3, $4, $5, $6, 'active', NOW(), NOW())
+      INSERT INTO customers (id, local_id, device_id, name, phone, address, customer_type, status, custom_milk_rate, custom_yogurt_rate, created_at, updated_at)
+      VALUES ($1, $2, 'web-portal', $3, $4, $5, $6, 'active', $7, $8, NOW(), NOW())
       RETURNING *
-    `, [cloudUuid, nextLocalId, name.trim(), phone || null, address || null, type]);
+    `, [cloudUuid, nextLocalId, name.trim(), phone || null, address || null, type, milkRateVal, yogurtRateVal]);
 
     const c = insertRes.rows[0];
     const created = {
@@ -218,7 +246,10 @@ router.post('/', requireCloudScreen('Customers'), async (req: CloudAuthRequest, 
       remainingBalance: 0,
       totalDue: 0,
       lastSaleDate: null,
-      customMilkRate: null,
+      customMilkRate: c.custom_milk_rate != null ? Number(c.custom_milk_rate) : null,
+      customYogurtRate: c.custom_yogurt_rate != null ? Number(c.custom_yogurt_rate) : null,
+      paymentReminder: Boolean(c.payment_reminder),
+      advanceBalance: 0,
     };
     return ApiResponse.success(res, 'Customer created successfully', created, 201);
   } catch (err) {
@@ -233,23 +264,32 @@ router.put('/:id', requireCloudScreen('Customers'), async (req: CloudAuthRequest
     const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
     const whereField = isUuid ? 'id' : 'local_id::text';
 
-    const { name, phone, address, customerType } = req.body;
+    const { name, phone, address, customerType, customMilkRate, customYogurtRate } = req.body;
     const existing = await queryWithRetry(`SELECT * FROM customers WHERE ${whereField} = $1`, [id]);
     if (existing.rows.length === 0) {
       return ApiResponse.error(res, 'Customer not found', 404);
     }
 
     const c = existing.rows[0];
+    const milkRateVal = customMilkRate !== undefined
+      ? (customMilkRate != null && Number(customMilkRate) > 0 ? Number(customMilkRate) : null)
+      : c.custom_milk_rate;
+    const yogurtRateVal = customYogurtRate !== undefined
+      ? (customYogurtRate != null && Number(customYogurtRate) > 0 ? Number(customYogurtRate) : null)
+      : c.custom_yogurt_rate;
+
     const updateRes = await queryWithRetry(`
       UPDATE customers
-      SET name = $1, phone = $2, address = $3, customer_type = $4, updated_at = NOW()
-      WHERE id = $5
+      SET name = $1, phone = $2, address = $3, customer_type = $4, custom_milk_rate = $5, custom_yogurt_rate = $6, updated_at = NOW()
+      WHERE id = $7
       RETURNING *
     `, [
       name !== undefined ? name.trim() : c.name,
       phone !== undefined ? (phone || null) : c.phone,
       address !== undefined ? (address || null) : c.address,
       customerType !== undefined ? customerType : c.customer_type,
+      milkRateVal,
+      yogurtRateVal,
       c.id
     ]);
 
@@ -261,6 +301,9 @@ router.put('/:id', requireCloudScreen('Customers'), async (req: CloudAuthRequest
       address: updated.address || null,
       customerType: updated.customer_type,
       status: updated.status || 'active',
+      customMilkRate: updated.custom_milk_rate != null ? Number(updated.custom_milk_rate) : null,
+      customYogurtRate: updated.custom_yogurt_rate != null ? Number(updated.custom_yogurt_rate) : null,
+      paymentReminder: Boolean(updated.payment_reminder),
       createdAt: updated.created_at ? new Date(updated.created_at).toISOString() : '',
       updatedAt: updated.updated_at ? new Date(updated.updated_at).toISOString() : '',
     }, 200);
@@ -293,6 +336,63 @@ router.patch('/:id/status', requireCloudScreen('Customers'), async (req: CloudAu
 
     await queryWithRetry(`UPDATE customers SET status = $1, updated_at = NOW() WHERE ${whereField} = $2`, [status, id]);
     return ApiResponse.success(res, 'Customer status updated', { status }, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// PATCH /api/customers/:id/payment-reminder - Toggle yellow warning in Neon
+router.patch('/:id/payment-reminder', requireCloudScreen('Customers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+    const paymentReminder = Boolean(req.body?.paymentReminder);
+
+    await queryWithRetry(`UPDATE customers SET payment_reminder = $1, updated_at = NOW() WHERE ${whereField} = $2`, [paymentReminder, id]);
+    return ApiResponse.success(res, paymentReminder ? 'Payment reminder warning enabled.' : 'Payment reminder warning cleared.', { paymentReminder }, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /api/customers/:id/advance - Receive advance payment in Neon
+router.post('/:id/advance', requireCloudScreen('Customers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+
+    const custRes = await queryWithRetry(`SELECT * FROM customers WHERE ${whereField} = $1`, [id]);
+    if (custRes.rows.length === 0) return ApiResponse.error(res, 'Customer not found.', 404);
+    const customer = custRes.rows[0];
+
+    const amt = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+    const method = (req.body?.paymentMethod || 'cash').toLowerCase() === 'online' ? 'online' : 'cash';
+    const notes = (req.body?.notes || '').trim() || 'Customer Advance Payment';
+    if (!amt || amt <= 0) return ApiResponse.error(res, 'Advance amount must be greater than 0.', 400);
+
+    const duesRes = await queryWithRetry(
+      `SELECT COALESCE(SUM(remaining_balance), 0)::float AS total_due FROM sales WHERE customer_uuid = $1 AND remaining_balance > 0`,
+      [customer.id]
+    );
+    const totalDue = Number(duesRes.rows[0]?.total_due || 0);
+    if (totalDue > 0) {
+      return ApiResponse.error(res, `Please clear previous dues of Rs. ${totalDue.toLocaleString()} first before adding an advance payment.`, 400);
+    }
+
+    const advId = crypto.randomUUID();
+    const maxIdRes = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM advance_transactions');
+    const nextLocalId = maxIdRes.rows[0]?.next_id || 1;
+    const todayYMD = new Date().toISOString().slice(0, 10);
+
+    const ins = await queryWithRetry(`
+      INSERT INTO advance_transactions (id, local_id, device_id, party_type, customer_uuid, transaction_type, amount, method, date, notes, created_at)
+      VALUES ($1, $2, 'web-portal', 'customer', $3, 'ADVANCE_IN', $4, $5, $6, $7, NOW())
+      RETURNING *
+    `, [advId, nextLocalId, customer.id, amt, method, todayYMD, notes]);
+
+    return ApiResponse.success(res, `Advance of Rs. ${amt.toLocaleString()} recorded for ${customer.name}.`, ins.rows[0], 201);
   } catch (err) {
     next(err);
   }
@@ -371,6 +471,64 @@ router.post('/:id/settle-all', requireCloudScreen('Customers'), async (req: Clou
   }
 });
 
+// GET /api/customers/:id/dues
+router.get('/:id/dues', requireCloudScreen('Customers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+
+    const custRes = await queryWithRetry(`SELECT * FROM customers WHERE ${whereField} = $1`, [id]);
+    if (custRes.rows.length === 0) {
+      return ApiResponse.error(res, 'Customer not found', 404);
+    }
+    const customer = custRes.rows[0];
+
+    const [duesRes, advRes] = await Promise.all([
+      queryWithRetry(`
+        SELECT id, local_id, sale_type, total_amount, paid_amount, discount_amount, remaining_balance, status, created_at
+        FROM sales
+        WHERE customer_uuid = $1 AND remaining_balance > 0 AND status IN ('pending', 'partial', 'unpaid')
+        ORDER BY created_at ASC
+      `, [customer.id]),
+      queryWithRetry(`
+        SELECT COALESCE(SUM(
+          CASE WHEN transaction_type = 'ADVANCE_IN' THEN amount
+               WHEN transaction_type IN ('ADVANCE_OUT', 'ADVANCE_USED') THEN -amount
+               ELSE 0 END
+        ), 0) AS advance_balance
+        FROM advance_transactions
+        WHERE party_type = 'customer' AND customer_uuid = $1
+      `, [customer.id]).catch(() => ({ rows: [{ advance_balance: 0 }] })),
+    ]);
+
+    const pendingSales = duesRes.rows.map((s: any) => ({
+      id: s.local_id ?? s.id,
+      saleType: s.sale_type,
+      totalAmount: Number(s.total_amount || 0),
+      paidAmount: Number(s.paid_amount || 0),
+      discountAmount: Number(s.discount_amount || 0),
+      remainingBalance: Number(s.remaining_balance || 0),
+      status: s.status,
+      createdAt: s.created_at,
+    }));
+
+    const totalDue = pendingSales.reduce((sum: number, s: any) => sum + s.remainingBalance, 0);
+    const advanceBalance = Math.max(0, Number(advRes.rows[0]?.advance_balance || 0));
+
+    return ApiResponse.success(res, 'Customer dues fetched successfully', {
+      customerId: customer.local_id ?? customer.id,
+      name: customer.name,
+      totalDue,
+      advanceBalance,
+      pendingSalesCount: pendingSales.length,
+      pendingSales,
+    }, 200);
+  } catch (err) {
+    next(err);
+  }
+});
+
 // GET /api/customers/:id
 router.get('/:id', requireCloudScreen('Customers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
   try {
@@ -385,7 +543,7 @@ router.get('/:id', requireCloudScreen('Customers'), async (req: CloudAuthRequest
     const customer = custRes.rows[0];
 
     // Fetch ledger sales and payments for customer
-    const [salesRes, paymentsRes] = await Promise.all([
+    const [salesRes, paymentsRes, balRes, advRes] = await Promise.all([
       queryWithRetry('SELECT * FROM sales WHERE customer_uuid = $1 ORDER BY created_at DESC LIMIT 50', [customer.id]),
       queryWithRetry(`
         SELECT p.* FROM payments p
@@ -393,8 +551,32 @@ router.get('/:id', requireCloudScreen('Customers'), async (req: CloudAuthRequest
         WHERE s.customer_uuid = $1
         ORDER BY p.created_at DESC LIMIT 50
       `, [customer.id]),
+      queryWithRetry(`SELECT COALESCE(SUM(remaining_balance), 0)::float AS bal FROM sales WHERE customer_uuid = $1 AND remaining_balance > 0`, [customer.id]),
+      queryWithRetry(`SELECT * FROM advance_transactions WHERE party_type = 'customer' AND customer_uuid = $1 ORDER BY created_at DESC`, [customer.id]).catch(() => ({ rows: [] as any[] })),
     ]);
 
+    const advTx = advRes.rows.map((t: any) => ({
+      id: t.local_id || t.id,
+      transactionType: t.transaction_type,
+      amount: Number(t.amount || 0),
+      method: t.method,
+      date: t.date,
+      notes: t.notes,
+      saleId: t.sale_uuid,
+    }));
+    const advIn = advTx.filter((t: any) => t.transactionType === 'ADVANCE_IN').reduce((s: number, t: any) => s + t.amount, 0);
+    const advUsed = advTx.filter((t: any) => t.transactionType === 'ADVANCE_USED').reduce((s: number, t: any) => s + t.amount, 0);
+
+    customer.id = customer.local_id || customer.id;
+    customer.customerType = customer.customer_type;
+    customer.customMilkRate = customer.custom_milk_rate != null ? Number(customer.custom_milk_rate) : null;
+    customer.customYogurtRate = customer.custom_yogurt_rate != null ? Number(customer.custom_yogurt_rate) : null;
+    customer.paymentReminder = Boolean(customer.payment_reminder);
+    customer.balance = Number(balRes.rows[0]?.bal || 0);
+    customer.advanceReceived = advIn;
+    customer.advanceUsed = advUsed;
+    customer.advanceBalance = Math.max(0, Math.round((advIn - advUsed) * 100) / 100);
+    customer.advanceTransactions = advTx;
     customer.recentSales = salesRes.rows;
     customer.recentPayments = paymentsRes.rows;
 

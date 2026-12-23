@@ -24,6 +24,11 @@ export interface ApiCustomer {
   totalDue?: number;
   lastSaleDate?: string | null;
   customMilkRate?: number | null;
+  customYogurtRate?: number | null;
+  advanceReceived?: number;
+  advanceUsed?: number;
+  advanceBalance?: number;
+  paymentReminder?: boolean;
 }
 
 export type CustomerRowKind = 'ledger' | 'walk_in' | 'split';
@@ -56,6 +61,7 @@ export interface CustomerTableRow {
   lastSaleDate: string | null;
   status?: string;
   customMilkRate?: number | null;
+  customYogurtRate?: number | null;
   /** cash | online | Split | Not Available */
   paymentType: string | null;
   /** For split groups — all sale ids in the group */

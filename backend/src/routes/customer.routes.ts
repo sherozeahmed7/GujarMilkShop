@@ -23,8 +23,14 @@ router.get('/:id/dues', authenticateJWT, CustomerController.getDues);
 // POST /api/customers/:id/settle-all — Clear ALL dues for customer
 router.post('/:id/settle-all', authenticateJWT, CustomerController.settleAll);
 
+// POST /api/customers/:id/advance — Receive advance payment from customer
+router.post('/:id/advance', authenticateJWT, CustomerController.receiveAdvance);
+
 // PATCH /api/customers/:id/status — Activate / deactivate
 router.patch('/:id/status', authenticateJWT, CustomerController.updateStatus);
+
+// PATCH /api/customers/:id/payment-reminder — Toggle yellow payment reminder warning
+router.patch('/:id/payment-reminder', authenticateJWT, CustomerController.updatePaymentReminder);
 
 // GET /api/customers/:id — Single customer
 router.get('/:id', authenticateJWT, CustomerController.getCustomer);

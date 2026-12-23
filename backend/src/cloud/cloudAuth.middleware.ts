@@ -15,7 +15,7 @@ export const loginLimiter = rateLimit({
 });
 
 export interface CloudAuthRequest extends express.Request {
-  user?: JwtPayload & { assignedScreens?: string[] };
+  user?: JwtPayload & { name?: string; assignedScreens?: string[] };
 }
 
 // Cloud JWT authentication middleware

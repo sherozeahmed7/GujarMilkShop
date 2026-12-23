@@ -1,5 +1,6 @@
 import React, { useState, useEffect } from 'react';
 import { Search, PlusCircle, Edit2, Lock, Trash2 } from 'lucide-react';
+import { Wallet, BookOpen } from 'lucide-react';
 import { Product } from '../../types/inventory';
 import { Pagination } from '../common/Pagination';
 
@@ -8,6 +9,8 @@ interface ProductsTabProps {
   onAddStockClick: (productId: string) => void;
   onEditClick: (product: Product) => void;
   onDeleteClick: (product: Product) => void;
+  onPaySupplierClick?: (product: Product) => void;
+  onLedgerClick?: (product: Product) => void;
 }
 
 export const ProductsTab: React.FC<ProductsTabProps> = ({
@@ -15,6 +18,8 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
   onAddStockClick,
   onEditClick,
   onDeleteClick,
+  onPaySupplierClick,
+  onLedgerClick,
 }) => {
   const [searchQuery, setSearchQuery] = useState('');
   const [currentPage, setCurrentPage] = useState(1);
@@ -112,6 +117,16 @@ export const ProductsTab: React.FC<ProductsTabProps> = ({
                       <button onClick={() => onAddStockClick(product.id)} className="p-1.5 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/30 rounded" title="Adjust Stock">
                         <PlusCircle className="w-4 h-4" />
                       </button>
+                    {onPaySupplierClick && !['milk', 'yogurt', 'butter', 'ghee', 'lassi'].includes(product.name.trim().toLowerCase()) && (
+                      <button onClick={() => onPaySupplierClick(product)} className="p-1.5 text-teal-600 hover:bg-teal-50 dark:hover:bg-teal-900/30 rounded" title="Pay Supplier (Cash Out)">
+                        <Wallet className="w-4 h-4" />
+                      </button>
+                    )}
+                    {onLedgerClick && !['milk', 'yogurt', 'butter', 'ghee', 'lassi'].includes(product.name.trim().toLowerCase()) && (
+                      <button onClick={() => onLedgerClick(product)} className="p-1.5 text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/30 rounded" title="Supplier Ledger">
+                        <BookOpen className="w-4 h-4" />
+                      </button>
+                    )}
                       <button onClick={() => onEditClick(product)} className="p-1.5 text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/30 rounded" title="Edit">
                         <Edit2 className="w-4 h-4" />
                       </button>

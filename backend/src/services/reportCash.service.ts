@@ -7,7 +7,7 @@ export async function currentDrawerCash(startDate?: Date, endDate?: Date) {
   if (startDate) {
     createdAt.gte = startDate;
   }
-  const [payments, expenses, suppliers, refunds, cashbook] = await Promise.all([
+  const [payments, expenses, suppliers, refunds, cashbook, customerAdvances] = await Promise.all([
     prisma.payment.aggregate({
       where: { method: 'cash', status: { in: ['completed', 'partial'] }, createdAt, sale: { status: { not: 'voided' } } },
       _sum: { amount: true },
@@ -22,6 +22,10 @@ export async function currentDrawerCash(startDate?: Date, endDate?: Date) {
       where: { transactionType: { in: ['Receive Amount', 'Pay Amount'] }, createdAt },
       select: { transactionType: true, amount: true },
     }),
+    prisma.advanceTransaction.aggregate({
+      where: { partyType: 'customer', transactionType: 'ADVANCE_IN', method: 'cash', createdAt },
+      _sum: { amount: true },
+    }),
   ]);
   const money = (value: number) => Math.round(value * 100) / 100;
   const breakdown = {
@@ -29,7 +33,10 @@ export async function currentDrawerCash(startDate?: Date, endDate?: Date) {
     expensePayments: money(expenses._sum.amount || 0),
     supplierPayments: money(suppliers._sum.amount || 0),
     refunds: money(refunds._sum.refundAmount || 0),
-    otherReceived: money(cashbook.filter(t => t.transactionType === 'Receive Amount').reduce((sum, t) => sum + t.amount, 0)),
+    otherReceived: money(
+      cashbook.filter(t => t.transactionType === 'Receive Amount').reduce((sum, t) => sum + t.amount, 0) +
+      (customerAdvances._sum.amount || 0)
+    ),
     otherPaid: money(cashbook.filter(t => t.transactionType === 'Pay Amount').reduce((sum, t) => sum + t.amount, 0)),
   };
   return {

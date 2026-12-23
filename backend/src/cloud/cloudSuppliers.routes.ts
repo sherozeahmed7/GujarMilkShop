@@ -433,4 +433,44 @@ router.post('/:id/payments', requireCloudScreen('Suppliers'), async (req: CloudA
   }
 });
 
+// POST /api/suppliers/:id/advance - Give advance payment to supplier in Neon
+router.post('/:id/advance', requireCloudScreen('Suppliers'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
+  try {
+    const id = req.params.id;
+    const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id);
+    const whereField = isUuid ? 'id' : 'local_id::text';
+
+    const supRes = await queryWithRetry(`SELECT * FROM suppliers WHERE ${whereField} = $1`, [id]);
+    if (supRes.rows.length === 0) return ApiResponse.error(res, 'Supplier not found', 404);
+    const supplier = supRes.rows[0];
+
+    const amt = Math.round(Number(req.body?.amount || 0) * 100) / 100;
+    if (!amt || amt <= 0) return ApiResponse.error(res, 'Advance amount must be greater than 0', 400);
+    const method = (req.body?.method || 'cash').toLowerCase() === 'online' ? 'online' : 'cash';
+    const date = (req.body?.date && /^\d{4}-\d{2}-\d{2}$/.test(req.body.date)) ? req.body.date : new Date().toISOString().split('T')[0];
+    const notes = (req.body?.notes || '').trim() || 'Advance Payment';
+
+    const payId = crypto.randomUUID();
+    const payMax = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM supplier_payments');
+    const payLocal = payMax.rows[0]?.next_id || 1;
+    await queryWithRetry(`
+      INSERT INTO supplier_payments (id, local_id, device_id, supplier_uuid, date, amount, method, notes, created_at, updated_at)
+      VALUES ($1, $2, 'web-portal', $3, $4, $5, $6, $7, NOW(), NOW())
+    `, [payId, payLocal, supplier.id, date, amt, method, notes]);
+
+    const advId = crypto.randomUUID();
+    const advMax = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM advance_transactions');
+    const advLocal = advMax.rows[0]?.next_id || 1;
+    const advRes = await queryWithRetry(`
+      INSERT INTO advance_transactions (id, local_id, device_id, party_type, supplier_uuid, transaction_type, amount, method, date, notes, created_at)
+      VALUES ($1, $2, 'web-portal', 'supplier', $3, 'ADVANCE_OUT', $4, $5, $6, $7, NOW())
+      RETURNING *
+    `, [advId, advLocal, supplier.id, amt, method, date, notes]);
+
+    return ApiResponse.success(res, `Advance of Rs. ${amt.toLocaleString()} given to ${supplier.name}.`, advRes.rows[0], 201);
+  } catch (err) {
+    next(err);
+  }
+});
+
 export default router;

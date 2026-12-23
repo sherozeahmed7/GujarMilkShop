@@ -184,21 +184,33 @@ router.post('/movements', requireCloudScreen('Inventory'), async (req: CloudAuth
 // POST /api/inventory - Create Product
 router.post('/', requireCloudScreen('Inventory'), async (req: CloudAuthRequest, res: Response, next: NextFunction) => {
   try {
-    const { name, code, category, unit, description, lowStockThreshold } = req.body;
+    const { name, code, category, unit, description, lowStockThreshold, sellPrice, cost } = req.body;
     if (!name || !name.trim()) return ApiResponse.error(res, 'Product name is required', 400);
     const prodCode = (code || name.slice(0, 4)).toUpperCase().trim();
     const cloudUuid = crypto.randomUUID();
+    const sellPriceVal = Number(sellPrice || 0);
+    const costVal = Number(cost || 0);
 
     const maxIdRes = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM inventory_products');
     const nextLocalId = maxIdRes.rows[0]?.next_id || 1;
 
     const insertRes = await queryWithRetry(`
-      INSERT INTO inventory_products (id, local_id, device_id, code, name, description, category, unit, tax, low_stock_threshold, is_active, is_locked, created_at, updated_at)
-      VALUES ($1, $2, 'web-portal', $3, $4, $5, $6, $7, '0', $8, true, false, NOW(), NOW())
+      INSERT INTO inventory_products (id, local_id, device_id, code, name, description, category, unit, tax, sell_price, low_stock_threshold, is_active, is_locked, created_at, updated_at)
+      VALUES ($1, $2, 'web-portal', $3, $4, $5, $6, $7, '0', $8, $9, true, false, NOW(), NOW())
       RETURNING *
-    `, [cloudUuid, nextLocalId, prodCode, name.trim(), description || '', category || 'Dairy', unit || 'kg', Number(lowStockThreshold || 10)]);
+    `, [cloudUuid, nextLocalId, prodCode, name.trim(), description || '', category || 'Dairy', unit || 'kg', sellPriceVal, Number(lowStockThreshold || 10)]);
 
     const p = insertRes.rows[0];
+    if (costVal > 0) {
+      const mId = crypto.randomUUID();
+      const mMax = await queryWithRetry('SELECT COALESCE(MAX(local_id), 0) + 1 AS next_id FROM inventory_movements');
+      const mLocal = mMax.rows[0]?.next_id || 1;
+      await queryWithRetry(`
+        INSERT INTO inventory_movements (id, local_id, device_id, product_uuid, quantity, movement_type, source, reference, unit_cost, date, created_at)
+        VALUES ($1, $2, 'web-portal', $3, 0, 'OPENING', 'Initial Product Cost', $4, $5, NOW(), NOW())
+      `, [mId, mLocal, p.id, `init-cost-${p.local_id || p.id}`, costVal]);
+    }
+
     return ApiResponse.success(res, 'Product created successfully', {
       id: String(p.local_id || p.id),
       code: p.code,
@@ -207,8 +219,8 @@ router.post('/', requireCloudScreen('Inventory'), async (req: CloudAuthRequest, 
       category: p.category,
       unit: p.unit,
       stock: 0,
-      sellPrice: 0,
-      cost: 0,
+      sellPrice: sellPriceVal,
+      cost: costVal,
       lowStockThreshold: Number(p.low_stock_threshold || 10),
       status: 'In Stock',
       isLocked: false,
@@ -308,21 +320,55 @@ router.get('/', requireCloudScreen('Inventory'), async (req: CloudAuthRequest, r
       params.push(`%${search}%`);
     }
     query += ' ORDER BY name ASC';
-    const productsRes = await queryWithRetry(query, params);
-    const rows = productsRes.rows.map((p: any) => ({
-      id: String(p.local_id || p.id),
-      code: p.code,
-      name: p.name,
-      description: p.description || '',
-      category: p.category || 'General',
-      unit: p.unit || 'kg',
-      stock: 0,
-      sellPrice: 0,
-      cost: 0,
-      lowStockThreshold: Number(p.low_stock_threshold || 10),
-      status: p.is_active ? 'In Stock' : 'Out of Stock',
-      isLocked: Boolean(p.is_locked),
-    }));
+    const [productsRes, movesRes, rateRes] = await Promise.all([
+      queryWithRetry(query, params),
+      queryWithRetry(`
+        SELECT product_uuid, COALESCE(SUM(quantity), 0)::float AS stock,
+               AVG(CASE WHEN unit_cost > 0 THEN unit_cost ELSE NULL END)::float AS avg_cost
+        FROM inventory_movements
+        GROUP BY product_uuid
+      `).catch(() => ({ rows: [] as any[] })),
+      queryWithRetry('SELECT milk_rate, yogurt_rate, lassi_rate, butter_rate, ghee_rate FROM daily_rates ORDER BY created_at DESC LIMIT 1').catch(() => ({ rows: [] as any[] })),
+    ]);
+
+    const moveMap = new Map<string, { stock: number; avgCost: number }>();
+    for (const m of movesRes.rows) {
+      moveMap.set(m.product_uuid, { stock: Number(m.stock || 0), avgCost: Number(m.avg_cost || 0) });
+    }
+    const latestRate = rateRes.rows[0] || {};
+    const rateForName = (n: string) => {
+      const low = n.toLowerCase();
+      if (low.includes('milk')) return Number(latestRate.milk_rate || 0);
+      if (low.includes('yogurt') || low === 'yog') return Number(latestRate.yogurt_rate || 0);
+      if (low.includes('lassi')) return Number(latestRate.lassi_rate || 0);
+      if (low.includes('butter')) return Number(latestRate.butter_rate || 0);
+      if (low.includes('ghee')) return Number(latestRate.ghee_rate || 0);
+      return 0;
+    };
+
+    const rows = productsRes.rows.map((p: any) => {
+      const m = moveMap.get(p.id) || { stock: 0, avgCost: 0 };
+      const dynRate = rateForName(p.name || '');
+      const isMilk = (p.name || '').toLowerCase().includes('milk') || (p.code || '').toUpperCase() === 'MILK';
+      const cost = m.avgCost > 0 ? Math.round(m.avgCost * 100) / 100 : (!isMilk && dynRate > 0 ? dynRate : 0);
+      const sellPrice = dynRate > 0 ? dynRate : Number(p.sell_price || 0);
+      const threshold = Number(p.low_stock_threshold || 10);
+      const status = m.stock <= 0 ? 'Out of Stock' : m.stock <= threshold ? 'Warning: Low' : 'In Stock';
+      return {
+        id: String(p.local_id || p.id),
+        code: p.code,
+        name: p.name,
+        description: p.description || '',
+        category: p.category || 'General',
+        unit: p.unit || 'kg',
+        stock: Math.round(m.stock * 100) / 100,
+        sellPrice,
+        cost,
+        lowStockThreshold: threshold,
+        status,
+        isLocked: Boolean(p.is_locked),
+      };
+    });
     return ApiResponse.success(res, 'Inventory fetched', rows, 200);
   } catch (err) {
     next(err);

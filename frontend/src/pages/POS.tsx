@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
-import { Plus, X, Search, UserRound, ChevronLeft, PauseCircle, RotateCcw, Trash2 } from 'lucide-react';
+import { Plus, X, Search, UserRound, ChevronLeft, PauseCircle, RotateCcw, Trash2, AlertTriangle } from 'lucide-react';
 import { invoke } from '@tauri-apps/api/core';
 import { rateService, StandardPrices } from '../services/rate.service';
 import { saleService, CreateSalePayload, SaleItemPayload } from '../services/sale.service';
@@ -274,9 +274,18 @@ export const POS: React.FC = () => {
 
   const effectiveMilkRate = customCustomerRate ?? defaultMilkRate;
   const milkRatePerKg = effectiveMilkRate;
-  const yogurtRatePerKg = prices?.yogurtRatePerKg ?? 0;
 
-  // When custom customer rate changes or customer selected, update Milk items currently in cart
+  const defaultYogurtRate = prices?.yogurtRatePerKg ?? 0;
+  const customCustomerYogurtRate =
+    paymentMethod === 'khata' &&
+    selectedKhataCustomer?.customYogurtRate != null &&
+    Number(selectedKhataCustomer.customYogurtRate) > 0
+      ? Number(selectedKhataCustomer.customYogurtRate)
+      : null;
+  const effectiveYogurtRate = customCustomerYogurtRate ?? defaultYogurtRate;
+  const yogurtRatePerKg = effectiveYogurtRate;
+
+  // When custom customer rates change or customer selected, update Milk & Yogurt items currently in cart
   useEffect(() => {
     setCart((prev) => {
       let changed = false;
@@ -291,11 +300,21 @@ export const POS: React.FC = () => {
             total,
           };
         }
+        if (item.name === 'Yogurt' && item.pricePerKg !== effectiveYogurtRate) {
+          changed = true;
+          const rate = effectiveYogurtRate;
+          const total = money(item.quantity * rate);
+          return {
+            ...item,
+            pricePerKg: rate,
+            total,
+          };
+        }
         return item;
       });
       return changed ? next : prev;
     });
-  }, [effectiveMilkRate]);
+  }, [effectiveMilkRate, effectiveYogurtRate]);
 
   const subtotal = useMemo(() => cart.reduce((sum, item) => sum + item.total, 0), [cart]);
   const finalTotal = useMemo(() => Math.max(0, money(subtotal - (discount || 0))), [subtotal, discount]);
@@ -728,11 +747,20 @@ export const POS: React.FC = () => {
     (async () => {
       try {
         let sale: any;
-        try {
-          sale = await invoke('save_pos_sale', { payload: snapshotPayload });
-        } catch (invokeErr: any) {
-          console.warn('[POS] Tauri direct save_pos_sale unavailable or failed, falling back to local service:', invokeErr);
+        const isKhataSale =
+          snapshotPayload.saleType === 'ledger_daily' ||
+          snapshotPayload.saleType === 'ledger_monthly';
+        if (isKhataSale) {
+          // Ledger sales go through backend SaleService so customer advance balance is atomically checked and deducted
           sale = await saleService.createSale(snapshotPayload);
+          customerService.getCustomers({ status: 'active' }).then(setKhataCustomers).catch(() => {});
+        } else {
+          try {
+            sale = await invoke('save_pos_sale', { payload: snapshotPayload });
+          } catch (invokeErr: any) {
+            console.warn('[POS] Tauri direct save_pos_sale unavailable or failed, falling back to local service:', invokeErr);
+            sale = await saleService.createSale(snapshotPayload);
+          }
         }
 
         const tCommit = performance.now();
@@ -1107,6 +1135,7 @@ export const POS: React.FC = () => {
                     {filteredKhataCustomers.map((c) => {
                       const isMonthly = c.customerType === 'monthly_ledger';
                       const isInactive = c.status === 'inactive';
+                      const hasWarning = Boolean(c.paymentReminder);
                       return (
                         <button
                           key={c.id}
@@ -1118,30 +1147,52 @@ export const POS: React.FC = () => {
                           className={`w-full text-left px-4 py-4 flex items-center gap-3 transition-colors ${
                             isInactive 
                               ? 'bg-red-50/50 hover:bg-red-100/50 active:bg-red-100' 
-                              : 'hover:bg-[#FEF3C7]/40 active:bg-[#FEF3C7]/70'
+                              : hasWarning
+                                ? 'bg-amber-200/80 border-l-4 border-l-amber-600 hover:bg-amber-200 active:bg-amber-300/70'
+                                : 'hover:bg-[#FEF3C7]/40 active:bg-[#FEF3C7]/70'
                           }`}
                         >
                           <div className={`w-10 h-10 rounded-full border flex items-center justify-center flex-shrink-0 ${
                             isInactive 
                               ? 'bg-red-100 text-red-600 border-red-200' 
-                              : 'bg-[#FEF3C7] text-[#166534] border-[#FDE68A]'
+                              : hasWarning
+                                ? 'bg-amber-300 text-amber-950 border-amber-500'
+                                : 'bg-[#FEF3C7] text-[#166534] border-[#FDE68A]'
                           }`}>
                             <UserRound className="w-5 h-5" />
                           </div>
                           <div className="min-w-0 flex-1 text-left">
-                            <div className={`text-sm truncate ${
-                              isInactive 
-                                ? 'line-through text-red-500 font-bold' 
-                                : 'font-bold text-slate-800'
-                            }`}>
-                              {c.name}
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span className={`text-sm truncate ${
+                                isInactive 
+                                  ? 'line-through text-red-500 font-bold' 
+                                  : 'font-bold text-slate-800'
+                              }`}>
+                                {c.name}
+                              </span>
+                              {hasWarning && (
+                                <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-300/90 text-amber-950 font-bold border border-amber-500 text-[10px]">
+                                  <AlertTriangle className="w-2.5 h-2.5" />
+                                  Ask Money
+                                </span>
+                              )}
                             </div>
                             {isInactive && (
                               <div className="text-[10px] text-red-500 font-semibold">Khata Ended / Inactive</div>
                             )}
                             {c.customMilkRate != null && Number(c.customMilkRate) > 0 && (
                               <div className="text-[10px] text-emerald-600 dark:text-emerald-400 font-bold">
-                                Special Rate: Rs. {c.customMilkRate}/kg
+                                Milk Rate: Rs. {c.customMilkRate}/kg
+                              </div>
+                            )}
+                            {c.customYogurtRate != null && Number(c.customYogurtRate) > 0 && (
+                              <div className="text-[10px] text-violet-600 dark:text-violet-400 font-bold">
+                                Yogurt Rate: Rs. {c.customYogurtRate}/kg
+                              </div>
+                            )}
+                            {c.advanceBalance != null && Number(c.advanceBalance) > 0 && (
+                              <div className="text-[10px] text-teal-600 dark:text-teal-400 font-bold">
+                                Advance: Rs. {Math.round(Number(c.advanceBalance)).toLocaleString()}
                               </div>
                             )}
                           </div>

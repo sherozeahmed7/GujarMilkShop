@@ -848,4 +848,74 @@ export class SupplierService {
       shiftClosedAt: row.shift?.closedAt || null,
     }));
   }
+
+  /** Give an advance payment to a supplier (deducts from shift cash if cash, and offsets future milk). */
+  static async giveAdvance(
+    userId: number,
+    supplierId: number,
+    payload: { amount: number; method?: string; date?: string; notes?: string }
+  ) {
+    const supplier = await prisma.supplier.findUnique({ where: { id: supplierId } });
+    if (!supplier) {
+      return { success: false, statusCode: 404, message: 'Supplier not found.' };
+    }
+
+    const amount = money(Number(payload.amount));
+    if (!amount || amount <= 0 || Number.isNaN(amount)) {
+      return { success: false, statusCode: 400, message: 'Advance amount must be greater than 0.' };
+    }
+
+    const method = (payload.method || 'cash').toLowerCase() === 'online' ? 'online' : 'cash';
+    const now = new Date();
+    const todayYMD = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    const date = payload.date && /^\d{4}-\d{2}-\d{2}$/.test(payload.date) ? payload.date : todayYMD;
+    const notes = payload.notes?.trim() || 'Advance Payment';
+
+    const result = await prisma.$transaction(async (tx) => {
+      const openShift = await tx.shift.findFirst({
+        where: { status: 'Open' },
+        orderBy: { openedAt: 'asc' },
+        select: { id: true },
+      });
+
+      const pay = await tx.supplierPayment.create({
+        data: {
+          supplierId,
+          date,
+          amount,
+          method,
+          notes,
+          createdById: userId,
+          shiftId: method === 'cash' ? openShift?.id || null : null,
+          cloudUuid: crypto.randomUUID(),
+        },
+      });
+      await SyncQueueService.enqueueCreate(tx, 'SupplierPayment', pay.id, pay, 1);
+
+      const adv = await tx.advanceTransaction.create({
+        data: {
+          partyType: 'supplier',
+          supplierId,
+          transactionType: 'ADVANCE_OUT',
+          amount,
+          method,
+          date,
+          shiftId: openShift?.id || null,
+          notes,
+          createdById: userId,
+          cloudUuid: crypto.randomUUID(),
+        },
+      });
+      await SyncQueueService.enqueueCreate(tx, 'AdvanceTransaction', adv.id, adv, 2);
+
+      return { payment: pay, advance: adv };
+    });
+
+    return {
+      success: true,
+      statusCode: 201,
+      message: `Advance of Rs. ${amount.toLocaleString()} given to ${supplier.name}.`,
+      data: result,
+    };
+  }
 }

@@ -57,24 +57,36 @@ export const getDailyStock = async (req: Request, res: Response, next: NextFunct
       orderBy: { id: "desc" },
       select: { milkRate: true, lassiRate: true, butterRate: true, gheeRate: true },
     });
-    const daySupplierMilkCost = await prisma.supplierCollection.aggregate({
-      where: {
-        date: targetDateStr,
-        quantity: { gt: 0 },
-        rate: { gt: 0 },
-      },
-      _avg: { rate: true },
-    });
-    const fallbackSupplierCost = await prisma.supplierCollection.aggregate({
-      where: { quantity: { gt: 0 }, rate: { gt: 0 } },
-      _avg: { rate: true },
-    });
+    const [dayCollections, allCollections] = await Promise.all([
+      prisma.supplierCollection.findMany({
+        where: { date: targetDateStr, quantity: { gt: 0 }, rate: { gt: 0 } },
+        select: { quantity: true, rate: true },
+      }),
+      prisma.supplierCollection.findMany({
+        where: { quantity: { gt: 0 }, rate: { gt: 0 } },
+        select: { quantity: true, rate: true },
+      }),
+    ]);
+
+    const calcWeightedRate = (rows: Array<{ quantity: unknown; rate: unknown }>): number => {
+      let totalQty = 0;
+      let weightedSum = 0;
+      for (const row of rows) {
+        const qty = Number(row.quantity || 0);
+        const rate = Number(row.rate || 0);
+        if (qty > 0 && rate > 0) {
+          totalQty += qty;
+          weightedSum += qty * rate;
+        }
+      }
+      return totalQty > 0 ? weightedSum / totalQty : 0;
+    };
 
     const milkTotal = Number(stock?.milkTotal ?? 0);
     const milkSellRatePerKg = Number(latestRate?.milkRate ?? 0);
     const milkCostPerKg = money(
-      Number(daySupplierMilkCost?._avg?.rate ?? 0) ||
-      Number(fallbackSupplierCost._avg.rate ?? 0) ||
+      calcWeightedRate(dayCollections) ||
+      calcWeightedRate(allCollections) ||
       milkSellRatePerKg * 0.65
     );
     const lassiRatePerKg = Number(latestRate?.lassiRate ?? 0);
@@ -120,13 +132,13 @@ export const getDailyStock = async (req: Request, res: Response, next: NextFunct
     // 4. Remaining Butter Cost = remaining butter weight * butter cost per kg
     const remainingButterCost = money(butterClosing * butterCostPerKg);
 
-    // 5. Ghee Cost (use gheeClosing when no production recorded)
-    const effectiveGheeKg = gheeProduced > 0 ? gheeProduced : gheeClosing;
-    const gheeTotalCost = money((butterConverted > 0 ? butterConverted : effectiveGheeKg) * butterCostPerKg);
-    const gheeCostPerKg = effectiveGheeKg > 0 ? money(gheeTotalCost / effectiveGheeKg) : 0;
-    const gheeTotalSellValue = money(effectiveGheeKg * gheeRatePerKg);
+    // 5. Ghee Cost (only calculate conversion cost when butter is actually converted to ghee)
+    const hasGheeConversion = butterConverted > 0 && gheeProduced > 0;
+    const gheeTotalCost = hasGheeConversion ? money(butterConverted * butterCostPerKg) : 0;
+    const gheeCostPerKg = hasGheeConversion ? money(gheeTotalCost / gheeProduced) : 0;
+    const gheeTotalSellValue = gheeProduced > 0 ? money(gheeProduced * gheeRatePerKg) : 0;
     const gheeClosingSellValue = money(gheeClosing * gheeRatePerKg);
-    const gheeClosingCostValue = money(gheeClosing * gheeCostPerKg);
+    const gheeClosingCostValue = hasGheeConversion ? money(gheeClosing * gheeCostPerKg) : 0;
 
     const lassiBreakEvenKg = lassiRatePerKg > 0 ? Math.round((milkAddedCost / lassiRatePerKg) * 1000) / 1000 : 0;
     const milkRecoveredFromLassi = money(lassiSold * lassiRatePerKg);

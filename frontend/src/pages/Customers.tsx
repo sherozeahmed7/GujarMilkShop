@@ -51,6 +51,7 @@ function mapLedgerRow(c: ApiCustomer): CustomerTableRow {
     lastSaleDate: c.lastSaleDate ?? null,
     status: c.status,
     customMilkRate: c.customMilkRate,
+    customYogurtRate: c.customYogurtRate,
     paymentType: 'Khata',
   };
 }
@@ -326,7 +327,13 @@ export const Customers: React.FC = () => {
           (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime()
         )
       );
-      setKhataReturns([]);
+      try {
+        const saleIds = list.map((s) => s.id).filter(Boolean);
+        const returnList = saleIds.length > 0 ? await getReturns({ saleIds }) : [];
+        setKhataReturns(returnList);
+      } catch {
+        setKhataReturns([]);
+      }
       setKhataRow(row);
       return;
     }

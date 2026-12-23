@@ -187,6 +187,8 @@ model Customer {
   customerType String   // "daily_ledger" | "monthly_ledger" | "walk_in"
   status       String   @default("active") // "active" | "inactive"
   customMilkRate Float? // Custom fixed milk rate per kg
+  customYogurtRate Float? // Custom fixed yogurt rate per kg
+  paymentReminder Boolean @default(false) // Yellow warning reminder to ask for money
   cloudUuid    String?  @unique // Embedded cloud identity (Phase 6); walk-in uses canonical 00000000-0000-4000-8000-000000000001
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -587,4 +589,28 @@ model ActivityLog {
   @@index([timestamp])
   @@index([module])
   @@index([action])
+}
+
+// ─── ADVANCE PAYMENTS (CUSTOMER & SUPPLIER) ────────────────────────────────
+
+model AdvanceTransaction {
+  id              Int      @id @default(autoincrement())
+  partyType       String   // "customer" | "supplier"
+  customerId      Int?
+  supplierId      Int?
+  transactionType String   // "ADVANCE_IN" | "ADVANCE_OUT" | "ADVANCE_USED"
+  amount          Float
+  method          String   @default("cash") // "cash" | "online" | "advance"
+  date            String   // YYYY-MM-DD
+  saleId          Int?
+  shiftId         Int?
+  notes           String?
+  createdById     Int?
+  cloudUuid       String?  @unique
+  createdAt       DateTime @default(now())
+
+  @@index([partyType, customerId])
+  @@index([partyType, supplierId])
+  @@index([transactionType, date])
+  @@index([shiftId])
 }

@@ -13,5 +13,6 @@ router.get('/:id', SupplierController.get);
 router.get('/:id/entries', SupplierController.entries);
 router.post('/:id/collections', SupplierController.collection);
 router.post('/:id/payments', SupplierController.payment);
+router.post('/:id/advance', SupplierController.giveAdvance);
 router.delete('/collections/:collectionId', SupplierController.deleteCollection);
 export default router;

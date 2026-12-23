@@ -3,6 +3,7 @@ import { Request, Response } from 'express';
 import { getNeonPool } from '../config/neonDb';
 import { claimEventUuid, ensurePermanentReplayGuard } from '../services/neonIdempotency.service';
 import { ensureNeonSchema } from '../services/neonSchemaInit.service';
+import { autoHealSyncForeignKeyError, isSyncConnectionError } from '../services/schemaAutoHealer.service';
 
 const TABLE_MAP: Record<string, string> = {
   User: 'users',
@@ -27,6 +28,7 @@ const TABLE_MAP: Record<string, string> = {
   CashPerson: 'cash_persons',
   CashbookTransaction: 'cashbook_transactions',
   ActivityLog: 'activity_logs',
+  AdvanceTransaction: 'advance_transactions',
 };
 
 const ALLOWED_COLUMNS: Record<string, Set<string>> = {
@@ -36,7 +38,7 @@ const ALLOWED_COLUMNS: Record<string, Set<string>> = {
     'is_active', 'guaranteed_advance', 'created_at', 'updated_at',
   ]),
   InventoryProduct: new Set([
-    'code', 'name', 'description', 'category', 'unit', 'tax', 'low_stock_threshold',
+    'code', 'name', 'description', 'category', 'unit', 'tax', 'sell_price', 'low_stock_threshold',
     'is_active', 'is_locked', 'created_at', 'updated_at',
   ]),
   DailyRate: new Set([
@@ -44,7 +46,8 @@ const ALLOWED_COLUMNS: Record<string, Set<string>> = {
     'updated_by_role', 'date', 'created_at',
   ]),
   Customer: new Set([
-    'name', 'phone', 'address', 'customer_type', 'status', 'created_at', 'updated_at',
+    'name', 'phone', 'address', 'customer_type', 'status', 'custom_milk_rate', 'custom_yogurt_rate',
+    'payment_reminder', 'created_at', 'updated_at',
   ]),
   Shift: new Set([
     'shift_date', 'opened_by_uuid', 'closed_by_uuid', 'opened_at', 'closed_at',
@@ -105,6 +108,10 @@ const ALLOWED_COLUMNS: Record<string, Set<string>> = {
   ]),
   ActivityLog: new Set([
     'timestamp', 'user', 'user_role', 'action', 'module', 'description', 'entity_id', 'ip', 'status', 'created_at', 'updated_at',
+  ]),
+  AdvanceTransaction: new Set([
+    'party_type', 'customer_uuid', 'supplier_uuid', 'transaction_type', 'amount', 'method',
+    'date', 'sale_uuid', 'shift_uuid', 'notes', 'created_by_uuid', 'created_at',
   ]),
 };
 
@@ -243,15 +250,46 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
   }
 
   const pool = getNeonPool();
-  const client = await pool.connect();
+  let client: any;
+  try {
+    client = await pool.connect();
+  } catch (connErr: any) {
+    console.warn(`[Sync API] Batch ${batchId}: Cloud DB unreachable (${connErr?.message || connErr}). Will retry automatically.`);
+    res.status(503).json({
+      status: 'error',
+      batchId,
+      error: connErr?.message || 'Cloud database unreachable',
+      retryable: true,
+    });
+    return;
+  }
+
+  let connectionLost = false;
+  const onClientError = (err: any) => {
+    connectionLost = true;
+    console.warn(`[Sync API] Active client connection error in batch ${batchId}:`, err?.message || err);
+  };
+  client.on('error', onClientError);
+
   const results: any[] = [];
 
   try {
     await ensureNeonSchema();
     await ensurePermanentReplayGuard(client);
 
-    for (const item of payloads) {
+    for (let idx = 0; idx < payloads.length; idx++) {
+      const item = payloads[idx];
       const { eventUuid, cloudUuid, entityType, deviceId, localId, operation, payload } = item;
+
+      if (connectionLost) {
+        results.push({
+          eventUuid,
+          status: 'FAILED',
+          error: 'Cloud connection lost mid-batch; will retry',
+          retryable: true,
+        });
+        continue;
+      }
 
       try {
         if (!eventUuid || !cloudUuid || !entityType || !deviceId || !operation) {
@@ -278,8 +316,8 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
         const rawPayload = typeof payload === 'string' ? JSON.parse(payload) : payload || {};
         const payloadObj = sanitizePayload(entityType, rawPayload);
 
-        // Provision missing required FKs safely
-        if (operation === 'CREATE' || operation === 'UPSERT') {
+        // Provision missing required FKs safely (for CREATE, UPSERT, and UPDATE — UPDATE can fall back to INSERT if row is missing in cloud)
+        if (operation === 'CREATE' || operation === 'UPSERT' || operation === 'UPDATE') {
           if (entityType === 'SaleItem' && !payloadObj.sale_uuid) throw new Error('SaleItem missing sale_uuid');
           if (entityType === 'Payment' && !payloadObj.sale_uuid) throw new Error('Payment missing sale_uuid');
           if (entityType === 'InventoryMovement') {
@@ -516,12 +554,29 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
                   await client.query('RELEASE SAVEPOINT prov_sup');
                 } catch {
                   try { await client.query('ROLLBACK TO SAVEPOINT prov_sup'); } catch {}
-                  // If concurrent provision collided, re-query
-                  const fbSup = await client.query('SELECT id FROM suppliers WHERE id=$1', [payloadObj.supplier_uuid]);
+                  // If concurrent provision or UNIQUE (device_id, local_id) / code collided, re-query by id, local_id, code, or any supplier
+                  const fbSup = await client.query(
+                    `SELECT id FROM suppliers
+                     WHERE id=$1
+                        OR (device_id=$2 AND local_id=$3)
+                        OR ($4::text IS NOT NULL AND code=$4::text)
+                     LIMIT 1`,
+                    [payloadObj.supplier_uuid, deviceId, supLocalId || 1, supCode || null]
+                  );
                   if (fbSup.rowCount && fbSup.rowCount > 0) {
                     payloadObj.supplier_uuid = fbSup.rows[0].id;
                     supResolved = true;
                   }
+                }
+              }
+              // Final guarantee for supplier_uuid on SupplierCollection/SupplierPayment: never leave a dangling UUID
+              if (!supResolved && (entityType === 'SupplierCollection' || entityType === 'SupplierPayment')) {
+                const anySup = await client.query('SELECT id FROM suppliers ORDER BY created_at ASC LIMIT 1');
+                if (anySup.rowCount && anySup.rowCount > 0) {
+                  payloadObj.supplier_uuid = anySup.rows[0].id;
+                  supResolved = true;
+                } else {
+                  delete payloadObj.supplier_uuid;
                 }
               }
             }
@@ -916,6 +971,12 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
                 if (attempt === 3) throw new Error(`Persistent unique violation after 3 retries: ${err.message}`);
                 continue;
               }
+              if (err.code === '23503' && attempt < 3) {
+                const healed = await autoHealSyncForeignKeyError(client, entityType, payloadObj, err);
+                if (healed) {
+                  continue;
+                }
+              }
               throw err;
             }
           }
@@ -925,15 +986,21 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
         await client.query('COMMIT');
         results.push({ eventUuid, status: 'SYNCED', resolvedUuid });
       } catch (err: any) {
-        try {
-          await client.query('ROLLBACK');
-        } catch {}
-        console.error(`[Sync API] Event ${eventUuid} FAILED:`, err.message);
+        const msg = String(err?.message || '');
+        if (isSyncConnectionError(err)) {
+          connectionLost = true;
+        }
+        if (!connectionLost) {
+          try {
+            await client.query('ROLLBACK');
+          } catch {}
+        }
+        console.error(`[Sync API] Event ${eventUuid} FAILED:`, msg);
         results.push({
           eventUuid,
           status: 'FAILED',
-          error: err.message,
-          retryable: isRetryableError(err),
+          error: msg,
+          retryable: connectionLost || isRetryableError(err),
         });
       }
     }
@@ -948,8 +1015,22 @@ export const syncBatch = async (req: Request, res: Response): Promise<void> => {
         console.warn('[SyncBatch] Async Walk-In aggregation warning:', e?.message || e);
       });
     } catch { }
+  } catch (batchErr: any) {
+    connectionLost = true;
+    console.warn(`[Sync API] Batch ${batchId} aborted due to connection/schema error:`, batchErr?.message || batchErr);
+    if (!res.headersSent) {
+      res.status(503).json({
+        status: 'error',
+        batchId,
+        error: batchErr?.message || 'Cloud sync batch failed',
+        retryable: true,
+      });
+    }
   } finally {
-    client.release();
+    client.removeListener('error', onClientError);
+    try {
+      client.release(connectionLost);
+    } catch {}
   }
 };
 

@@ -22,6 +22,7 @@ export class CustomerController {
     }
   }
 
+
   /**
    * GET /api/customers/summary — global stats for summary cards
    * Optional query: scope=ledger → Khata Ledger cards only
@@ -105,6 +106,7 @@ export class CustomerController {
     }
   }
 
+
   /**
    * GET /api/customers/:id
    */
@@ -147,6 +149,7 @@ export class CustomerController {
     }
   }
 
+
   /**
    * PATCH /api/customers/:id/status
    * Body: { status: "active" | "inactive" }
@@ -173,6 +176,7 @@ export class CustomerController {
       next(error);
     }
   }
+
 
   /**
    * GET /api/customers/:id/dues
@@ -215,6 +219,61 @@ export class CustomerController {
       }
 
       DashboardController.clearCache();
+      return ApiResponse.success(res, result.message!, result.data, result.statusCode);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+
+  /**
+   * POST /api/customers/:id/advance
+   * Body: { paymentMethod: "cash" | "online", amount: number, notes?: string }
+   */
+  static async receiveAdvance(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const id = Number(req.params.id);
+      if (!id || Number.isNaN(id)) {
+        return ApiResponse.error(res, 'Invalid customer id.', 400);
+      }
+
+      const { paymentMethod, amount, notes } = req.body;
+      const result = await CustomerService.receiveAdvance(
+        id,
+        paymentMethod,
+        Number(amount),
+        notes,
+        req.user?.userId
+      );
+
+      if (!result.success) {
+        return ApiResponse.error(res, result.message!, result.statusCode);
+      }
+
+      DashboardController.clearCache();
+      return ApiResponse.success(res, result.message!, result.data, result.statusCode);
+    } catch (error) {
+      next(error);
+    }
+  }
+
+  /**
+   * PATCH /api/customers/:id/payment-reminder
+   * Body: { paymentReminder: boolean }
+   */
+  static async updatePaymentReminder(req: AuthenticatedRequest, res: Response, next: NextFunction) {
+    try {
+      const id = Number(req.params.id);
+      if (!id || Number.isNaN(id)) {
+        return ApiResponse.error(res, 'Invalid customer id.', 400);
+      }
+
+      const { paymentReminder } = req.body;
+      const result = await CustomerService.updatePaymentReminder(id, Boolean(paymentReminder));
+      if (!result.success) {
+        return ApiResponse.error(res, result.message!, result.statusCode);
+      }
+
       return ApiResponse.success(res, result.message!, result.data, result.statusCode);
     } catch (error) {
       next(error);

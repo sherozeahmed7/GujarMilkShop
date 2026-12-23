@@ -182,3 +182,91 @@ function getSqliteDefault(field: any): string {
 
   return '';
 }
+
+/**
+ * Checks whether a Postgres / Neon sync error is a transient network, DNS,
+ * or dropped-socket error that should be retried safely without crashing.
+ */
+export function isSyncConnectionError(err: any): boolean {
+  const msg = String(err?.message || err || '');
+  return (
+    msg.includes('Connection terminated') ||
+    msg.includes('not queryable') ||
+    msg.includes('ECONNRESET') ||
+    msg.includes('ECONNREFUSED') ||
+    msg.includes('ENOTFOUND') ||
+    msg.includes('ETIMEDOUT') ||
+    msg.includes('socket hang up')
+  );
+}
+
+/**
+ * Auto-heals Postgres 23503 (foreign_key_violation) errors during cloud sync
+ * by either stripping optional dangling UUIDs or mapping required FKs to an
+ * existing parent row in Neon.
+ *
+ * Returns true if the payload was healed and the operation should be retried.
+ */
+export async function autoHealSyncForeignKeyError(
+  client: { query: (sql: string, params?: any[]) => Promise<any> },
+  entityType: string,
+  payloadObj: Record<string, any>,
+  err: any
+): Promise<boolean> {
+  if (err?.code !== '23503') return false;
+  const detail = `${err?.constraint || ''} ${err?.detail || ''} ${err?.message || ''}`;
+
+  // Optional FKs — safe to strip so the record itself is never lost
+  if (detail.includes('customer_uuid') && entityType === 'Sale') {
+    delete payloadObj.customer_uuid;
+    console.warn(`[AutoHealer] Stripped dangling customer_uuid on Sale so sync can succeed.`);
+    return true;
+  }
+  if (detail.includes('shift_uuid')) {
+    delete payloadObj.shift_uuid;
+    console.warn(`[AutoHealer] Stripped dangling shift_uuid on ${entityType} so sync can succeed.`);
+    return true;
+  }
+  if (detail.includes('sale_uuid') && entityType === 'Return') {
+    delete payloadObj.sale_uuid;
+    console.warn(`[AutoHealer] Stripped dangling sale_uuid on Return so sync can succeed.`);
+    return true;
+  }
+
+  // User FKs — map to first existing user or strip if nullable
+  const userMatch = detail.match(/(created_by_uuid|closed_by_uuid|opened_by_uuid|user_uuid)/);
+  if (userMatch) {
+    const col = userMatch[1];
+    try {
+      const fallbackUser = await client.query('SELECT id FROM users ORDER BY created_at ASC LIMIT 1');
+      if (fallbackUser.rowCount && fallbackUser.rowCount > 0) {
+        payloadObj[col] = fallbackUser.rows[0].id;
+      } else {
+        delete payloadObj[col];
+      }
+      console.warn(`[AutoHealer] Auto-healed ${col} on ${entityType}.`);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  // Required Supplier FK on SupplierCollection / SupplierPayment
+  if (
+    detail.includes('supplier_uuid') &&
+    (entityType === 'SupplierCollection' || entityType === 'SupplierPayment')
+  ) {
+    try {
+      const anySup = await client.query('SELECT id FROM suppliers ORDER BY created_at ASC LIMIT 1');
+      if (anySup.rowCount && anySup.rowCount > 0) {
+        payloadObj.supplier_uuid = anySup.rows[0].id;
+        console.warn(`[AutoHealer] Auto-healed supplier_uuid on ${entityType} using fallback supplier.`);
+        return true;
+      }
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}

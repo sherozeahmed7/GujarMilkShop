@@ -73,6 +73,16 @@ export const InventoryReport: React.FC = () => {
     return matchSearch && matchCat && matchSup && matchStat;
   });
 
+  const dailyRows: any[] = (data?.dailyBreakdown || []).filter((d: any) => {
+    const q = searchTerm.toLowerCase().trim();
+    if (!q) return true;
+    return (
+      (d.productName || '').toLowerCase().includes(q) ||
+      (d.sku || '').toLowerCase().includes(q)
+    );
+  });
+  const fmtQty = (n: number) => Number(n || 0).toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 3 });
+
   const receipts: any[] = data?.supplierMilkReceipts || [];
   const totalReceiptMilk = receipts.reduce((sum, r) => sum + (Number(r.quantity) || 0), 0);
   const totalReceiptCost = receipts.reduce((sum, r) => sum + (Number(r.purchaseCost) || 0), 0);
@@ -86,7 +96,9 @@ export const InventoryReport: React.FC = () => {
         exportData={filtered}
         exportColumns={[
           { header: 'SKU', dataKey: 'sku' }, { header: 'Product', dataKey: 'name' },
-          { header: 'Category', dataKey: 'category' }, { header: 'Current Stock', dataKey: 'stock' },
+          { header: 'Category', dataKey: 'category' }, { header: 'Opening Stock', dataKey: 'openingStock' },
+          { header: 'Stock In', dataKey: 'stockIn' }, { header: 'Stock Out', dataKey: 'stockOut' },
+          { header: 'Remaining Stock', dataKey: 'remainingStock' },
           { header: 'Purchase Cost', dataKey: 'costPrice' }, { header: 'Selling Price', dataKey: 'salePrice' },
           { header: 'Inventory Value', dataKey: 'inventoryValue' }, { header: 'Status', dataKey: 'stockStatus' }
         ]}
@@ -240,21 +252,29 @@ export const InventoryReport: React.FC = () => {
             <div className="px-5 py-4 border-b border-slate-200 dark:border-[#2d4a35] flex justify-between items-center">
               <div>
                 <h3 className="font-bold text-slate-800 dark:text-[#e2f5e8]">Inventory Status</h3>
-                <p className="text-xs text-slate-500 dark:text-[#64916e] mt-0.5">Current stock on hand and valuation for: <span className="font-medium text-slate-700 dark:text-[#a7c4ae]">{filter.label}</span></p>
+                <p className="text-xs text-slate-500 dark:text-[#64916e] mt-0.5">Opening, Stock In, Stock Out &amp; Remaining stock for: <span className="font-medium text-slate-700 dark:text-[#a7c4ae]">{filter.label}</span></p>
+              </div>
+              <div className="flex items-center gap-4 text-xs font-semibold">
+                <span className="text-emerald-600 dark:text-emerald-400">
+                  In: +{fmtQty(data.summary.totalPeriodStockIn ?? 0)}
+                </span>
+                <span className="text-rose-600 dark:text-rose-400">
+                  Out: −{fmtQty(data.summary.totalPeriodStockOut ?? 0)}
+                </span>
               </div>
             </div>
             <div className="overflow-x-auto">
-              <table className="w-full text-left border-collapse min-w-[950px]">
+              <table className="w-full text-left border-collapse min-w-[1050px]">
                 <thead className="bg-slate-50 dark:bg-[#142119] sticky top-0">
                   <tr>
-                    {['Product', 'SKU', 'Category', 'Current Stock', 'Purchase Cost', 'Selling Price', 'Inventory Value', 'Status', 'Last Updated'].map(h => (
-                      <th key={h} className="px-4 py-3 text-xs font-semibold text-slate-600 dark:text-[#a7c4ae] uppercase">{h}</th>
+                    {['Product', 'SKU', 'Category', 'Opening', 'Stock In (+)', 'Stock Out (−)', 'Remaining', 'Purchase Cost', 'Inventory Value', 'Status'].map(h => (
+                      <th key={h} className={`px-4 py-3 text-xs font-semibold text-slate-600 dark:text-[#a7c4ae] uppercase ${['Opening', 'Stock In (+)', 'Stock Out (−)', 'Remaining', 'Purchase Cost', 'Inventory Value'].includes(h) ? 'text-right' : ''}`}>{h}</th>
                     ))}
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-[#2d4a35]">
                   {filtered.length === 0 && (
-                    <tr><td colSpan={9} className="px-4 py-8 text-center text-slate-400 dark:text-[#64916e] text-sm">No products found matching your filters.</td></tr>
+                    <tr><td colSpan={10} className="px-4 py-8 text-center text-slate-400 dark:text-[#64916e] text-sm">No products found matching your filters.</td></tr>
                   )}
                   {filtered
                     .slice((currentPage - 1) * itemsPerPage, currentPage * itemsPerPage)
@@ -265,10 +285,12 @@ export const InventoryReport: React.FC = () => {
                       <td className="px-4 py-3 text-sm">
                         <span className="px-2 py-0.5 bg-slate-100 text-slate-600 dark:bg-slate-500/15 dark:text-[#8ba895] rounded text-xs font-medium">{p.category}</span>
                       </td>
-                      <td className="px-4 py-3 text-sm font-bold text-slate-800 dark:text-[#e2f5e8]">{p.currentStock ?? p.stock}</td>
-                      <td className="px-4 py-3 text-sm text-slate-600 dark:text-[#a7c4ae]">{fmt(p.costPrice)}</td>
-                      <td className="px-4 py-3 text-sm text-blue-600 dark:text-blue-400 font-medium">{fmt(p.salePrice)}</td>
-                      <td className="px-4 py-3 text-sm font-semibold text-slate-800 dark:text-[#e2f5e8]">{fmt(p.inventoryValue)}</td>
+                      <td className="px-4 py-3 text-sm text-right font-mono text-slate-600 dark:text-[#a7c4ae]">{fmtQty(p.openingStock ?? 0)}</td>
+                      <td className="px-4 py-3 text-sm text-right font-mono font-semibold text-emerald-600 dark:text-emerald-400">+{fmtQty(p.stockIn ?? 0)}</td>
+                      <td className="px-4 py-3 text-sm text-right font-mono font-semibold text-rose-600 dark:text-rose-400">−{fmtQty(p.stockOut ?? 0)}</td>
+                      <td className="px-4 py-3 text-sm text-right font-mono font-bold text-slate-800 dark:text-[#e2f5e8]">{fmtQty(p.remainingStock ?? p.stock)}</td>
+                      <td className="px-4 py-3 text-sm text-right text-slate-600 dark:text-[#a7c4ae]">{fmt(p.costPrice)}</td>
+                      <td className="px-4 py-3 text-sm text-right font-semibold text-slate-800 dark:text-[#e2f5e8]">{fmt(p.inventoryValue)}</td>
                       <td className="px-4 py-3 text-sm">
                         <span className={`px-2 py-0.5 rounded text-xs font-medium ${
                           p.stockStatus === 'In Stock' ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-400' :
@@ -278,7 +300,6 @@ export const InventoryReport: React.FC = () => {
                           {p.stockStatus}
                         </span>
                       </td>
-                      <td className="px-4 py-3 text-sm text-slate-500 dark:text-[#8ba895]">{new Date(p.lastUpdated).toLocaleDateString()}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -295,6 +316,53 @@ export const InventoryReport: React.FC = () => {
                 itemLabel="products"
               />
             )}
+          </div>
+
+          {/* Daily Date-Wise Stock Report */}
+          <div className="bg-white dark:bg-[#1a2e1f] rounded-xl shadow-sm border border-slate-200 dark:border-[#2d4a35] overflow-hidden">
+            <div className="px-5 py-4 border-b border-slate-200 dark:border-[#2d4a35] flex justify-between items-center flex-wrap gap-2">
+              <div>
+                <h3 className="font-bold text-slate-800 dark:text-[#e2f5e8]">Daily Stock Movement Report (Date-Wise)</h3>
+                <p className="text-xs text-slate-500 dark:text-[#64916e] mt-0.5">
+                  Daily Opening, Stock In, Returns, Stock Out &amp; Remaining for: <span className="font-medium text-slate-700 dark:text-[#a7c4ae]">{filter.label}</span>
+                </p>
+              </div>
+              <span className="text-xs font-semibold px-2.5 py-1 bg-slate-100 dark:bg-[#142119] text-slate-600 dark:text-[#a7c4ae] rounded-lg">
+                {dailyRows.length} Daily Record{dailyRows.length === 1 ? '' : 's'}
+              </span>
+            </div>
+            <div className="overflow-x-auto max-h-[420px]">
+              <table className="w-full text-left border-collapse min-w-[780px]">
+                <thead className="bg-slate-50 dark:bg-[#142119] sticky top-0">
+                  <tr>
+                    {['Date', 'Product', 'Opening', 'Stock In (+)', 'Returns (+)', 'Stock Out (−)', 'Remaining'].map(h => (
+                      <th key={h} className={`px-4 py-3 text-xs font-semibold text-slate-600 dark:text-[#a7c4ae] uppercase ${['Opening', 'Stock In (+)', 'Returns (+)', 'Stock Out (−)', 'Remaining'].includes(h) ? 'text-right' : ''}`}>{h}</th>
+                    ))}
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-[#2d4a35]">
+                  {dailyRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-4 py-8 text-center text-slate-400 dark:text-[#64916e] text-sm">
+                        No stock movements recorded in the selected date filter.
+                      </td>
+                    </tr>
+                  ) : (
+                    dailyRows.map((d: any, idx: number) => (
+                      <tr key={`${d.date}-${d.sku}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-[#1e3124] transition-colors">
+                        <td className="px-4 py-3 text-sm font-semibold text-slate-700 dark:text-[#e2f5e8] whitespace-nowrap">{d.date}</td>
+                        <td className="px-4 py-3 text-sm font-medium text-slate-800 dark:text-[#e2f5e8]">{d.productName} <span className="text-xs text-slate-400">({d.unit})</span></td>
+                        <td className="px-4 py-3 text-sm text-right font-mono text-slate-600 dark:text-[#a7c4ae]">{fmtQty(d.openingStock)}</td>
+                        <td className="px-4 py-3 text-sm text-right font-mono font-semibold text-emerald-600 dark:text-emerald-400">+{fmtQty(d.stockIn)}</td>
+                        <td className="px-4 py-3 text-sm text-right font-mono text-violet-600 dark:text-violet-400">{d.returns > 0 ? `+${fmtQty(d.returns)}` : '0.00'}</td>
+                        <td className="px-4 py-3 text-sm text-right font-mono font-semibold text-rose-600 dark:text-rose-400">−{fmtQty(d.stockOut)}</td>
+                        <td className="px-4 py-3 text-sm text-right font-mono font-bold text-slate-800 dark:text-[#e2f5e8]">{fmtQty(d.remainingStock)}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
           </div>
 
           {/* Supplier Milk Receiving Details Table */}

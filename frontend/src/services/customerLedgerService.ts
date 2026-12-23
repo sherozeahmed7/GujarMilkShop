@@ -1,5 +1,7 @@
 ﻿import { apiClient } from './apiClient';
 import { SaleRecord } from './sale.service';
+import { getReturns } from './returnsService';
+import { ReturnRecord } from '../types/returns';
 
 export interface MilkEntry {
   id: string;
@@ -23,12 +25,22 @@ export interface PaymentEntry {
   addedBy: string;
 }
 
+export interface ReturnEntry {
+  id: string;
+  billNumber: string;
+  date: string;
+  amount: number;
+  returnType: string;
+  reason?: string;
+}
+
 export interface LedgerSummary {
   totalMilk: number;
   currentMonthAmount: number;
   previousBalance: number;
   totalPayable: number;
   totalReceived: number;
+  totalReturned: number;
   remaining: number;
 }
 
@@ -141,29 +153,68 @@ export const customerLedgerService = {
     });
   },
 
+  async getMonthlyReturns(customerId: string, month: number, year: number): Promise<ReturnEntry[]> {
+    const range = monthRange(month, year);
+    const fromDate = localDateKey(range.start);
+    const toDate = localDateKey(range.end);
+    const records: ReturnRecord[] = await getReturns({
+      customerId: Number(customerId),
+      fromDate,
+      toDate,
+    });
+    return records
+      .filter((r) => r.status !== 'Cancelled')
+      .map((r, idx) => ({
+        id: String(r.returnId || `${r.billNumber}-${idx}`),
+        billNumber: String(r.billNumber),
+        date: r.date,
+        amount: money(Number(r.refundAmount) || 0),
+        returnType: r.returnType || 'Return',
+        reason: r.reason || '',
+      }));
+  },
+
   async getPreviousBalance(customerId: string, month: number, year: number): Promise<number> {
     const range = monthRange(month, year);
+    const monthStartKey = localDateKey(range.start);
     // All sales billed before the start of this month
-    const historicalSales = await getSales(customerId, undefined, new Date(range.start.getTime() - 1));
+    const [historicalSales, allSales, allReturns] = await Promise.all([
+      getSales(customerId, undefined, new Date(range.start.getTime() - 1)),
+      getSales(customerId),
+      getReturns({ customerId: Number(customerId) }),
+    ]);
     const billed = historicalSales.reduce((sum, sale) => sum + Number(sale.totalAmount || 0), 0);
     // All payments made before the start of this month
-    const allSales = await getSales(customerId);
     const allPayments = getPayments(allSales, customerId);
     const paidBeforeThisMonth = allPayments
       .filter((p) => new Date(p.date) < range.start)
       .reduce((sum, payment) => sum + payment.amount, 0);
-    return money(billed - paidBeforeThisMonth);
+    // All returns dated before the start of this month
+    const returnedBeforeThisMonth = allReturns
+      .filter((r) => r.status !== 'Cancelled' && r.date && r.date < monthStartKey)
+      .reduce((sum, r) => sum + Number(r.refundAmount || 0), 0);
+    return money(billed - paidBeforeThisMonth - returnedBeforeThisMonth);
   },
 
   async getMonthlySummary(customerId: string, month: number, year: number): Promise<LedgerSummary> {
-    const [entries, payments, previousBalance] = await Promise.all([
+    const [entries, payments, returns, previousBalance] = await Promise.all([
       this.getMonthlyMilkEntries(customerId, month, year),
       this.getMonthlyPayments(customerId, month, year),
+      this.getMonthlyReturns(customerId, month, year),
       this.getPreviousBalance(customerId, month, year),
     ]);
     const currentMonthAmount = money(entries.reduce((sum, entry) => sum + entry.amount, 0));
     const totalReceived = money(payments.reduce((sum, payment) => sum + payment.amount, 0));
+    const totalReturned = money(returns.reduce((sum, ret) => sum + ret.amount, 0));
     const totalPayable = money(previousBalance + currentMonthAmount);
-    return { totalMilk: money(entries.reduce((sum, entry) => sum + entry.quantity, 0)), currentMonthAmount, previousBalance, totalPayable, totalReceived, remaining: money(totalPayable - totalReceived) };
+    return {
+      totalMilk: money(entries.reduce((sum, entry) => sum + entry.quantity, 0)),
+      currentMonthAmount,
+      previousBalance,
+      totalPayable,
+      totalReceived,
+      totalReturned,
+      remaining: money(totalPayable - totalReceived - totalReturned),
+    };
   },
 };
